@@ -61,8 +61,8 @@ The platform documentation for agents in one file: concepts, how an app runs, ap
 - **Services of one environment** reach each other at `http://<service>.internal`, without a port.
 
 `oxarium.toml` in the root of the repository is optional: without it there is one service, `web`, and
-the build is found out as below. These are its keys; an unknown one fails the deployment
-(`config_invalid`):
+the build is found out as below. What it says counts for the version that it comes with. These are its
+keys; an unknown one fails the deployment (`config_invalid`):
 
 ```toml
 [services.web]
@@ -121,6 +121,19 @@ What is built when nothing names a `builder`, the first line that fits:
 | 9 | `requirements.txt`, `pyproject.toml`, `Pipfile`, `setup.py` or `uv.lock` | `python` | `web:` of the `Procfile`, else the server for the app that FastAPI, Flask, Streamlit, Gradio … make, else `main.py` and its like | container |
 | 10 | `composer.json` or `*.php` | `php` | Apache with PHP | container |
 | 11 | `index.html` | `static` | — | static (`.`) |
+
+A repository may hold several apps, or say in a compose file how its services belong together. Nothing has
+to be written into it: the deployment ends with `detection_failed` or `start_command_required`, and its
+`choice` lists what can run. Ask the user where it is not clear, then deploy once more:
+
+- **some of the apps**, each as a service of its own: `oxa deploy --app web --app docs`, or `deploy_create`
+  with `apps`;
+- **everything in the compose file**, whose images the server builds: `oxa deploy --compose
+  docker-compose.yml`, or `deploy_create` with `compose_file`. `apps_check` with the failed `deployment` says
+  before that what the file creates and which values it asks for. The project keeps the file: every later
+  push builds and runs it as it is then.
+
+In production, what you choose becomes the project's with a person's yes. Say it with each deployment until then.
 
 Of a project that it builds the server reads the code, its example of a `.env` and its framework, and sees to
 what nobody has to be asked for. Neither do it by hand nor ask the user for it:
@@ -205,6 +218,7 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `oxa vars`: Environment variables (values are write-only)
 - `oxa vars list`: List variable keys of an environment (values are never shown)
 - `oxa vars set`: Create or replace a variable; the value is read from stdin or a hidden prompt
+- `oxa vars build`: Let builds see variables too, not only the app when it runs; their values stay
 - `oxa vars unset`: Delete a variable
 - `oxa vars import`: Set every variable of a .env file ("-" reads stdin)
 - `oxa alerts`: Alerts: what needs somebody now, and what did
@@ -369,7 +383,7 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `approvals_list`: List approval requests, newest first. Only a human can approve or reject, in the dashboard.
 - `apps_backup`: Back up an app, or a project's own disks, now, while it goes on. Waits for approval.
 - `apps_backups`: List the backups of an app or a project's own disks, why none are made, and the last restore.
-- `apps_check`: What installing an app or a compose file, or updating a project's app, would create and still needs.
+- `apps_check`: What an app, a compose file (also one in deployed code) or an app's update would create and still needs.
 - `apps_install`: Install an app of the store, or a compose file, as a new project. Usually waits for approval.
 - `apps_restore`: Bring back a backup of an app or of a project's own disks, or undo that. Waits for approval.
 - `apps_search`: Search the app store: apps that install as a project of their own. With `app`: one app and its questions.
