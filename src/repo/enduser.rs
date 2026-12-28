@@ -308,14 +308,15 @@ pub async fn host(db: impl PgExecutor<'_>, slug: &str) -> Result<Option<HostRow>
     .await
 }
 
-/// The API host labels of the projects whose workspace has sign-in on and
-/// that are not suspended: each ref, and a label moved from Supabase.
-pub async fn api_labels(db: impl PgExecutor<'_>) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT l.label FROM projects p \
-           JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
+/// The API host labels of the projects that are not suspended: each ref, and a label moved from Supabase. Only of those
+/// whose workspace has sign-in on, or whose own code may have sandboxes, and with each whether it may.
+pub async fn api_labels(db: impl PgExecutor<'_>) -> Result<Vec<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT l.label, p.sandboxes = 'people_and_app' FROM projects p \
+           LEFT JOIN workspace_auth a ON a.workspace_id = p.workspace_id AND a.enabled \
           CROSS JOIN LATERAL (VALUES (p.ref), (p.api_label)) AS l(label) \
-          WHERE p.suspended_at IS NULL AND p.addon_of IS NULL AND l.label IS NOT NULL ORDER BY 1",
+          WHERE (a.workspace_id IS NOT NULL OR p.sandboxes = 'people_and_app') \
+            AND p.suspended_at IS NULL AND p.addon_of IS NULL AND l.label IS NOT NULL ORDER BY 1",
     )
     .fetch_all(db)
     .await

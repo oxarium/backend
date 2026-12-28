@@ -149,6 +149,11 @@ pub const AUTH_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_617
 /// Requests to the auth runtime: its forms and what apps call are small.
 const AUTH_MAX_BODY_BYTES: u64 = 1024 * 1024;
 const AUTH_RESPONSE_HEAD_TIMEOUT_S: u32 = 30;
+/// The same runtime for the projects whose own code has sandboxes: a file goes through it whole, and it waits for a
+/// sandbox to run as the console does.
+pub const SANDBOXES_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_7362_6f78_0001);
+const SANDBOXES_MAX_BODY_BYTES: u64 = crate::sandboxes::talk::FILE_MAX + (1 << 20);
+const SANDBOXES_RESPONSE_HEAD_TIMEOUT_S: u32 = 80;
 /// The id of the console's platform service (self-host.md: the dashboard and
 /// API published through the HTTP router on a single server).
 pub const CONSOLE_SERVICE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_8000_8000_636f_6e73_0001);
@@ -191,6 +196,16 @@ struct PlatformService {
 
 fn auth_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
     platform_service(AUTH_SERVICE_ID, "auth", upstreams, AUTH_MAX_BODY_BYTES, AUTH_RESPONSE_HEAD_TIMEOUT_S)
+}
+
+fn sandboxes_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
+    platform_service(
+        SANDBOXES_SERVICE_ID,
+        "auth",
+        upstreams,
+        SANDBOXES_MAX_BODY_BYTES,
+        SANDBOXES_RESPONSE_HEAD_TIMEOUT_S,
+    )
 }
 
 fn console_service(upstreams: &[std::net::SocketAddr]) -> PlatformService {
@@ -636,16 +651,20 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
             serde_json::to_writer(&mut out.body, &auth_service(&state.config.auth.upstreams))
                 .map_err(AppError::internal)?;
             let slugs = repo::enduser::sign_in_slugs(&mut *tx).await?;
-            let mut hosts: Vec<String> = slugs.into_iter().map(|slug| format!("{slug}.{domain}")).collect();
+            let mut hosts: Vec<(String, Uuid)> =
+                slugs.into_iter().map(|slug| (format!("{slug}.{domain}"), AUTH_SERVICE_ID)).collect();
             // The projects' API hosts (`<label>.<APPS_DOMAIN>`): the same runtime.
             if let Some(apps_domain) = state.config.compute.apps_domain.as_deref() {
-                let labels = repo::enduser::api_labels(&mut *tx).await?;
-                hosts.extend(
-                    labels
-                        .into_iter()
-                        .filter(|label| crate::enduser::is_api_label(label))
-                        .map(|label| format!("{label}.{apps_domain}")),
-                );
+                let mut labels = repo::enduser::api_labels(&mut *tx).await?;
+                labels.retain(|(label, _)| crate::enduser::is_api_label(label));
+                if labels.iter().any(|(_, sandboxes)| *sandboxes) {
+                    out.body.push(b',');
+                    serde_json::to_writer(&mut out.body, &sandboxes_service(&state.config.auth.upstreams))
+                        .map_err(AppError::internal)?;
+                }
+                hosts.extend(labels.into_iter().map(|(label, sandboxes)| {
+                    (format!("{label}.{apps_domain}"), if sandboxes { SANDBOXES_SERVICE_ID } else { AUTH_SERVICE_ID })
+                }));
                 // The Data API under the API hosts of projects that have it on, served by the
                 // `data` instances (fleet-protocol.md "Data API service").
                 data_paths = data_api_paths(&mut tx, apps_domain).await?;
@@ -675,9 +694,9 @@ async fn build(state: &AppState) -> AppResult<Snapshot> {
         serde_json::to_writer(&mut out.body, &registry_service(upstream)).map_err(AppError::internal)?;
     }
     out.body.extend_from_slice(b"]");
-    for hostname in sign_in {
+    for (hostname, service_id) in sign_in {
         let paths = data_paths.remove(&hostname).unwrap_or_default();
-        out.push_host(hostname, AUTH_SERVICE_ID);
+        out.push_host(hostname, service_id);
         if let Some(host) = out.hosts.last_mut() {
             host.paths = paths;
         }
