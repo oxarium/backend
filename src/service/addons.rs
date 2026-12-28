@@ -153,6 +153,10 @@ async fn ensure_one_more(conn: &mut PgConnection, project_id: Uuid, environment_
         let detail = "This project is an app itself, and its file says what belongs to it. Nothing can be added.";
         return Err(AppError::conflict(ErrorCode::Conflict, detail));
     }
+    if let Some(file) = repo::apps::compose_file_of(&mut *conn, project_id).await? {
+        let detail = format!("`{file}` in the project's repository says what belongs to it. Add it there.");
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
+    }
     if repo::addons::count(&mut *conn, environment_id).await? >= MAX {
         let detail = format!("An environment can have {MAX} add-ons. Remove one first.");
         return Err(AppError::conflict(ErrorCode::AddonLimitReached, detail));
@@ -1417,7 +1421,7 @@ impl Wish {
     async fn again(self, state: &AppState) -> AppResult<New> {
         let Self { slug, revision, compose, settings, images, values, name, variables, naming, previews } = self;
         let known = named(name.as_deref(), &slug);
-        let origin = Origin { compose, settings, from: Some((slug, revision)), tested: BTreeMap::new(), images };
+        let origin = Origin { compose, settings, from: Some((slug, revision)), images, ..Origin::default() };
         let said = Said { values: values_of(values), ..Said::default() };
         let app = examine(state, None, origin, known, said).await?;
         app.refuse(&Space::default())?;

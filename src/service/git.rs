@@ -261,6 +261,9 @@ pub async fn link(
     };
     repo::github::delete_link(&mut *tx, project.id).await?;
     repo::git::put(&mut *tx, &new).await?;
+    if before.is_none() {
+        repo::apps::drop_unused_compose(&mut *tx, project.id).await?;
+    }
     let meta = json!({
         "provider": "git", "repository": shown(&url), "url": url, "auth": new.auth,
         "production_branch": new.production_branch, "previews": new.previews,
@@ -468,6 +471,10 @@ async fn moved(state: &AppState, link: &LinkRow, change: Change) -> AppResult<St
     let Some(production) = repo::compute::production_environment(&state.db, link.project_id).await? else {
         return Ok(Started::Nothing);
     };
+    // Such a project has no previews.
+    if !of_production && repo::apps::compose_file_of(&state.db, link.project_id).await?.is_some() {
+        return Ok(Started::Nothing);
+    }
     let (there, preview) = match &branch {
         Some(branch) if !of_production => {
             (repo::previews::of_branch(&state.db, link.project_id, branch).await?, Some(branch))

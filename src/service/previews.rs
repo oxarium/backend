@@ -96,6 +96,9 @@ pub async fn find_or_create(
     if let Some(id) = repo::previews::of_branch(&mut *tx, production.project_id, branch).await? {
         return Ok(id);
     }
+    if let Some(file) = repo::apps::compose_file_of(&mut *tx, production.project_id).await? {
+        return Err(crate::service::app_builds::no_previews(&file));
+    }
     ensure_room(&mut tx, state, production.project_id).await?;
     let mut created = None;
     for hashed in [false, true] {
