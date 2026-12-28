@@ -266,9 +266,9 @@ async fn a_page_can_read_every_answer_but_those_of_admin_calls() {
     site.stack.teardown().await;
 }
 
-/// `/rest/v1` comes here while nothing serves it: the project's Data API is off. The answer is one of the
-/// Data API's own, for the page's client library (docs/data-api.md section 1), and it says nothing about
-/// the project: one that is not there gets the same, and so does any key.
+/// `/rest/v1` and `/realtime/v1` come here while nothing serves them: the project's Data API is off, or its
+/// realtime. The answer is one of the Data API's own, for the page's client library (docs/data-api.md section 1),
+/// and it says nothing about the project: one that is not there gets the same, and so does any key.
 #[tokio::test]
 async fn a_page_can_read_that_the_data_api_is_off() {
     let site = site().await;
@@ -286,6 +286,8 @@ async fn a_page_can_read_that_the_data_api_is_off() {
         (host.as_str(), "/rest/v1"),
         (host.as_str(), "/preview/pr-7/rest/v1/rpc/add"),
         (host.as_str(), "/preview/nope/rest/v1/todos"),
+        (host.as_str(), "/realtime/v1/api/broadcast"),
+        (host.as_str(), "/preview/pr-7/realtime/v1/websocket?vsn=2.0.0"),
         (nobodys.as_str(), "/rest/v1/todos"),
     ] {
         for key in [("apikey", site.a.as_str()), ("apikey", site.a_secret.as_str()), ("authorization", bearer.as_str())]
@@ -303,7 +305,7 @@ async fn a_page_can_read_that_the_data_api_is_off() {
         assert!(r.headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"), "{:?}", r.headers);
     }
     assert_eq!(answers.len(), 1, "the same everywhere: {answers:?}");
-    for path in ["/rest", "/rest/v10/todos", "/x/rest/v1/todos", "/preview/pr-7/x/rest/v1/todos"] {
+    for path in ["/rest", "/rest/v10/todos", "/x/rest/v1/todos", "/preview/pr-7/x/rest/v1/todos", "/realtime"] {
         let r = ask(&host, Method::GET, path, ("apikey", site.a.as_str())).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
         assert_ne!(r.body["code"], "PGRST125", "{path} is no path of the Data API");

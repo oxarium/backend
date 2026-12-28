@@ -215,7 +215,8 @@ fn split_preview(path: &str) -> (Option<&str>, &str) {
 /// (compute/routes.rs `data_api_paths`).
 fn is_data_api(path: &str) -> bool {
     let rest = split_preview(path).1;
-    rest == "/rest/v1" || rest.starts_with("/rest/v1/")
+    let is_below = |api| rest.strip_prefix(api).is_some_and(|below| below.is_empty() || below.starts_with('/'));
+    is_below("/rest/v1") || is_below("/realtime/v1")
 }
 
 /// The `404` of [`is_data_api`]'s paths, in PostgREST's shape, so an app

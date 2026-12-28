@@ -5882,6 +5882,19 @@ async fn path_routes_sign_in_hosts_and_run_time_urls() {
     assert_eq!(api_route["service_id"], auth["id"]);
     assert_eq!(api_route["paths"], json!([{ "prefix": "/rest/v1", "service_id": data["id"] }]));
     assert!(on.host(&sign_in).unwrap().get("paths").is_none());
+    // Realtime is a setting of its own: its path comes and goes with it.
+    let mut seen = on.generation();
+    for (realtime, served) in [(true, ["/rest/v1", "/realtime/v1"].as_slice()), (false, &["/rest/v1"])] {
+        let mut conn = app.owner_db.acquire().await.unwrap();
+        let row = oxarium_backend::repo::data_api::DataApiRow { realtime, ..row.clone() };
+        oxarium_backend::repo::data_api::put(&mut conn, &row).await.unwrap();
+        drop(conn);
+        let routes = c.router.snapshot().await;
+        assert!(routes.generation() > seen, "it moves the HTTP routes");
+        seen = routes.generation();
+        let paths: Vec<Value> = served.iter().map(|path| json!({ "prefix": path, "service_id": data["id"] })).collect();
+        assert_eq!(routes.host(&api_host).unwrap()["paths"], json!(paths));
+    }
     let service = app.get(&format!("/v1/projects/{project}/services"), owner).await;
     let api_config =
         service.body["data"].as_array().unwrap().iter().find(|s| s["name"] == "api").unwrap()["config"].clone();

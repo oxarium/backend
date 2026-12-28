@@ -275,14 +275,14 @@ async fn data_upstreams(conn: &mut sqlx::PgConnection) -> Result<Vec<std::net::S
 }
 
 /// `<label>.<apps_domain>` → its Data API paths, for every project that has the API on and whose
-/// host is served (sign-in on, not suspended): `/rest/v1`, and `/preview/<name>/rest/v1` of each
-/// preview (not suspended) with a database.
+/// host is served (sign-in on, not suspended): `/rest/v1`, with realtime on also `/realtime/v1`, and
+/// the same below `/preview/<name>` of each preview (not suspended) with a database.
 async fn data_api_paths(
     conn: &mut sqlx::PgConnection,
     apps_domain: &str,
 ) -> Result<std::collections::HashMap<String, Vec<PathRoute>>, sqlx::Error> {
-    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
-        "SELECT l.label, coalesce((SELECT array_agg(e.name ORDER BY e.name) FROM environments e \
+    let rows: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT l.label, s.realtime, coalesce((SELECT array_agg(e.name ORDER BY e.name) FROM environments e \
                   WHERE e.project_id = p.id AND e.kind = 'preview' AND e.suspended_at IS NULL \
                     AND EXISTS (SELECT 1 FROM databases d WHERE d.environment_id = e.id \
                                    AND d.kind = 'project' AND d.deleted_at IS NULL)), '{}') \
@@ -295,19 +295,19 @@ async fn data_api_paths(
     .fetch_all(conn)
     .await?;
     let mut out = std::collections::HashMap::new();
-    for (label, previews) in rows {
+    for (label, realtime, previews) in rows {
         if !crate::enduser::is_api_label(&label) {
             continue;
         }
-        let mut paths = vec![PathRoute { prefix: "/rest/v1".to_owned(), service_id: DATA_SERVICE_ID }];
+        let served: &[&str] = if realtime { &["/rest/v1", "/realtime/v1"] } else { &["/rest/v1"] };
         // A name the API host would not resolve gets no path (enduser::api_preview).
-        paths.extend(
-            previews
-                .into_iter()
-                .filter(|n| n.len() <= 63 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
-                .map(|name| PathRoute { prefix: format!("/preview/{name}/rest/v1"), service_id: DATA_SERVICE_ID }),
-        );
-        out.insert(format!("{label}.{apps_domain}"), paths);
+        let named = |n: &String| n.len() <= 63 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+        let below = previews.into_iter().filter(named).map(|name| format!("/preview/{name}"));
+        let paths = std::iter::once(String::new()).chain(below).flat_map(|below| {
+            let route = move |path| PathRoute { prefix: format!("{below}{path}"), service_id: DATA_SERVICE_ID };
+            served.iter().map(route)
+        });
+        out.insert(format!("{label}.{apps_domain}"), paths.collect());
     }
     Ok(out)
 }
