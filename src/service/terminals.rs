@@ -7,12 +7,12 @@
 use std::time::Duration;
 
 use axum::extract::ws::WebSocket;
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
+use crate::compute::exec::{Coming, NoStream};
 use crate::compute::model::StartTerminal;
-use crate::compute::terminal::{Client, End, Expected, LAST_OUTPUT, LAST_WORD, Stream, join};
+use crate::compute::terminal::{Client, End, LAST_OUTPUT, LAST_WORD, Stream, join};
 use crate::compute::{ensure_enabled, exec};
 use crate::db::tunnel::{PER_ACTOR, Slot};
 use crate::error::{AppError, AppResult};
@@ -25,8 +25,6 @@ use crate::service::compute::{compute_access, token_on_production};
 use crate::service::{AuditCtx, auth, sandbox_commands, sandboxes};
 use crate::state::AppState;
 
-/// A server that has just asked for the stream has it by then.
-const UPGRADES_WITHIN: Duration = Duration::from_secs(5);
 /// While this process stops, a client hears of it, but is not waited for.
 const STOPS_WITHIN: Duration = Duration::from_secs(2);
 /// So many looks in a row may fail before nobody may have a terminal any longer: the database is away for a moment when
@@ -101,13 +99,9 @@ async fn allowed_in(state: &AppState, caller: &Caller, environment_id: Uuid, ser
 
 /// A terminal of which its server knows.
 struct Open {
-    id: Uuid,
+    coming: Coming,
     node_id: Uuid,
     instance_id: Uuid,
-    expected: Expected,
-    /// Its server has reported something of it.
-    news: Option<watch::Receiver<()>>,
-    until: Instant,
 }
 
 /// Everything from the first message of the client to its last one.
@@ -122,22 +116,21 @@ pub async fn serve(state: AppState, opening: Opening, socket: WebSocket) {
         }
         None => return,
     };
-    let (end, ran) = match stream(&state, opening.at, &mut open, &mut client).await {
+    let (end, ran) = match stream(&state, opening.at, &mut open.coming, &mut client).await {
         Ok(stream) => {
             let pace = state.compute.exec.terminals.pace();
             let over = over(&state, &opening, &open, pace.look);
             join(&mut client, stream, open.instance_id, pace, over).await
         }
         Err(end) => {
-            // From now on its server asks in vain, and starts nothing.
-            open.expected.give_up();
+            open.coming.give_up();
             (end, false)
         }
     };
     let (exit_code, problem, refusal) = said(opening.at, &end, ran);
-    if let Err(err) = exec::close(&state, (open.id, open.node_id), ran, exit_code, problem).await {
+    if let Err(err) = exec::close(&state, (open.coming.id, open.node_id), ran, exit_code, problem).await {
         // Its server tells the end of it as well.
-        tracing::warn!(command = %open.id, error = ?err, "writing down the end of a terminal failed");
+        tracing::warn!(command = %open.coming.id, error = ?err, "writing down the end of a terminal failed");
     }
     let within = match end {
         End::Client => return,
@@ -177,11 +170,9 @@ async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Optio
     })
 }
 
-/// Waits for the stream of a terminal, of which its server is only told afterwards: that may ask for it at once.
 fn expect(state: &AppState, instance_id: Uuid, node_id: Uuid) -> Open {
-    let (id, exec) = (Uuid::now_v7(), &state.compute.exec);
-    let (expected, news) = (exec.terminals.expect(id, node_id), exec.follow(id));
-    Open { id, node_id, instance_id, expected, news, until: Instant::now() + exec.terminals.pace().begin }
+    let until = Instant::now() + state.compute.exec.terminals.pace().begin;
+    Open { coming: Coming::new(state, node_id, until), node_id, instance_id }
 }
 
 /// Sends it to its server.
@@ -192,7 +183,7 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
             has_second_factor(&opening.caller)?;
             let of = sandboxes::enter(state, &opening.caller, id).await?;
             let open = expect(state, id, of.sandbox.node_id);
-            sandbox_commands::open(state, &of, &opening.audit, open.id, start).await?;
+            sandbox_commands::open(state, &of, &opening.audit, open.coming.id, start).await?;
             return Ok(open);
         }
     };
@@ -204,7 +195,7 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
     let target = target_of(state, &env, &rt, asked.instance_id).await?;
     let open = expect(state, target.id, target.node_id);
     let going = Going {
-        id: open.id,
+        id: open.coming.id,
         audit: &opening.audit,
         env: &env,
         rt: &rt,
@@ -218,45 +209,25 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
 }
 
 /// The stream of its server, or why there is none.
-async fn stream(state: &AppState, at: At, open: &mut Open, client: &mut Client) -> Result<Stream, End> {
-    let word = |word: String| End::Process { exit_code: None, problem: Some(word) };
-    loop {
-        let now = Instant::now();
-        if now >= open.until {
-            // A server asks for the stream before it starts anything, and from now on it asks in vain.
-            if open.expected.give_up() {
-                return Err(word("not_started".to_owned()));
-            }
-            return match timeout(UPGRADES_WITHIN, &mut open.expected.stream).await {
-                Ok(Ok(stream)) => Ok(stream),
-                _ => Err(End::Lost),
-            };
+async fn stream(state: &AppState, at: At, coming: &mut Coming, client: &mut Client) -> Result<Stream, End> {
+    let none = tokio::select! {
+        stream = coming.opened(state) => match stream {
+            Ok(stream) => return Ok(stream),
+            Err(none) => none,
+        },
+        () = client.gone() => return Err(End::Client),
+        () = stops(state) => return Err(End::Console),
+    };
+    let word = match none {
+        NoStream::Lost => return Err(End::Lost),
+        NoStream::NotStarted => "not_started".to_owned(),
+        NoStream::Gone => "container_ended".to_owned(),
+        NoStream::Ended(told) => {
+            let refused = told.refused.filter(|said| known(at, said).is_some() || refusal_in(at, said).is_some());
+            refused.or(told.problem).unwrap_or_default()
         }
-        let news = open.news.as_mut();
-        let news = async move {
-            match news {
-                Some(news) => news.changed().await.is_ok(),
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            stream = &mut open.expected.stream => return stream.map_err(|_| End::Lost),
-            () = client.gone() => return Err(End::Client),
-            () = stops(state) => return Err(End::Console),
-            _ = news => {}
-            () = sleep_until(open.until.min(now + exec::LOOK_AGAIN)) => {}
-        }
-        match repo::commands::told(&state.db, open.id).await {
-            Ok(Some(told)) if !told.ended => {}
-            // Its service is deleted, and it with that.
-            Ok(None) => return Err(word("container_ended".to_owned())),
-            Ok(Some(told)) => {
-                let refused = told.refused.filter(|said| known(at, said).is_some() || refusal_in(at, said).is_some());
-                return Err(word(refused.or(told.problem).unwrap_or_default()));
-            }
-            Err(err) => tracing::warn!(command = %open.id, error = %err, "looking at a terminal failed"),
-        }
-    }
+    };
+    Err(End::Process { exit_code: None, problem: Some(word) })
 }
 
 /// This process of the console stops.
@@ -273,9 +244,11 @@ async fn over(state: &AppState, opening: &Opening, open: &Open, every: Duration)
         loop {
             if !written {
                 // What was secret goes with that, so it is tried until it works.
-                match repo::commands::joined(&state.db, open.id).await {
+                match repo::commands::joined(&state.db, open.coming.id).await {
                     Ok(()) => written = true,
-                    Err(err) => tracing::warn!(command = %open.id, error = %err, "writing down a terminal failed"),
+                    Err(err) => {
+                        tracing::warn!(command = %open.coming.id, error = %err, "writing down a terminal failed")
+                    }
                 }
             }
             sleep(every).await;
@@ -283,7 +256,7 @@ async fn over(state: &AppState, opening: &Opening, open: &Open, every: Duration)
                 Ok(true) => blind = 0,
                 Ok(false) => return End::Lost,
                 Err(err) if err.status().is_server_error() && blind < BLIND_LOOKS => {
-                    tracing::warn!(command = %open.id, error = ?err, "looking at who has a terminal failed");
+                    tracing::warn!(command = %open.coming.id, error = ?err, "looking at who has a terminal failed");
                     blind += 1;
                 }
                 Err(_) => return End::Access,
