@@ -339,6 +339,14 @@ async fn the_data_workload_lives_while_a_project_has_the_api_on() {
     assert_eq!(s["egress_to"], json!([{ "address": "10.90.0.1", "port": 18444 }]), "{s}");
     assert_eq!(s["env"]["OXARIUM_DATA_CONTROL_PLANE"], "10.90.0.1:18444");
     assert!(s.get("network").is_none(), "bridge, the default: {s}");
+    // Room for sockets comes with the first project that has realtime on, and goes with the last.
+    for (realtime, mib) in [(true, 96), (false, 64)] {
+        sqlx::query("UPDATE project_data_api SET realtime = $1").bind(realtime).execute(&app.owner_db).await.unwrap();
+        data_workload::ensure(&app.state).await.unwrap();
+        let s = spec().await.expect("the workload");
+        assert_eq!(s["resources"]["memory_bytes"], mib << 20, "{s}");
+        assert_eq!(s["env"]["OXARIUM_DATA_MEMORY_BYTES"], (mib << 20).to_string());
+    }
 
     switch(&app, project, false).await;
     data_workload::ensure(&app.state).await.unwrap();
@@ -458,7 +466,7 @@ async fn the_data_listener_is_on_this_servers_own_node() {
         .unwrap();
     }
     // What the backup brought back.
-    let lost = data_workload::spec("registry.example/oxa-data:0.1.0", "127.0.0.31:18446".parse().unwrap(), &[]);
+    let lost = data_workload::spec("registry.example/oxa-data:0.1.0", "127.0.0.31:18446".parse().unwrap(), &[], false);
     oxarium_backend::repo::workloads::insert(&app.owner_db, Uuid::now_v7(), "data", Pool::Edge, 1, &lost)
         .await
         .unwrap();

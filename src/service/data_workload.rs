@@ -23,8 +23,10 @@ use crate::state::AppState;
 pub const WORKLOAD: &str = crate::db::DATA_WORKLOAD;
 /// Where `oxa-data` serves HTTP (the HTTP routers' upstream) and its health check.
 pub const PORT: u16 = 8080;
-/// Memory limit of an instance (fleet-protocol.md).
+/// Memory limit of an instance (fleet-protocol.md), and what it has beside that where a project has realtime on: its
+/// sockets, and a budget of its own for what goes over them.
 const MEMORY_BYTES: i64 = 64 << 20;
+const REALTIME_BYTES: i64 = 32 << 20;
 const CPU_MILLIS: i64 = 500;
 /// The workload goes this long after the last project switched the API off.
 const UNUSED_FOR_S: i64 = 600;
@@ -46,8 +48,9 @@ fn control(state: &AppState) -> Option<SocketAddrV4> {
 }
 
 /// The spec: `control` is where the `data` listener is, `routers` the overlay addresses of the DB
-/// routers.
-pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> ContainerSpec {
+/// routers, `realtime` whether a project has that on.
+pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr], realtime: bool) -> ContainerSpec {
+    let memory_bytes = MEMORY_BYTES + if realtime { REALTIME_BYTES } else { 0 };
     let mut egress_to = vec![EgressTo { address: control.ip().to_string(), port: control.port() }];
     for router in routers {
         let target = EgressTo { address: router.to_string(), port: ROUTER_DATA_PORT };
@@ -62,7 +65,7 @@ pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> Contain
     let env = BTreeMap::from([
         ("OXARIUM_DATA_CONTROL_PLANE".to_owned(), control.to_string()),
         ("OXARIUM_DATA_LISTEN".to_owned(), format!("0.0.0.0:{PORT}")),
-        ("OXARIUM_DATA_MEMORY_BYTES".to_owned(), MEMORY_BYTES.to_string()),
+        ("OXARIUM_DATA_MEMORY_BYTES".to_owned(), memory_bytes.to_string()),
         // Its allocator gives memory back at once: after a flood it has room for the next one.
         ("MIMALLOC_PURGE_DELAY".to_owned(), "0".to_owned()),
     ]);
@@ -71,7 +74,7 @@ pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> Contain
         command: None,
         args: None,
         env,
-        resources: Resources { cpu_millis: CPU_MILLIS, memory_bytes: MEMORY_BYTES },
+        resources: Resources { cpu_millis: CPU_MILLIS, memory_bytes },
         ports: vec![PortSpec { name: "http".to_owned(), container_port: PORT, protocol: "tcp".to_owned() }],
         sandbox: "runc".to_owned(),
         health: Some(HealthSpec {
@@ -92,8 +95,10 @@ pub fn spec(image: &str, control: SocketAddrV4, routers: &[Ipv4Addr]) -> Contain
 pub async fn ensure(state: &AppState) -> AppResult<()> {
     let Some(image) = state.config.databases.data_image.as_deref() else { return Ok(()) };
     let Some(control) = control(state) else { return Ok(()) };
-    let wanted: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_data_api WHERE enabled)").fetch_one(&state.db).await?;
+    let (wanted, realtime): (bool, bool) =
+        sqlx::query_as("SELECT count(*) > 0, coalesce(bool_or(realtime), false) FROM project_data_api WHERE enabled")
+            .fetch_one(&state.db)
+            .await?;
     let routers: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT DISTINCT n.overlay_address FROM instances i \
            JOIN system_workloads w ON w.id = i.workload_id JOIN nodes n ON n.id = i.node_id \
@@ -108,7 +113,7 @@ pub async fn ensure(state: &AppState) -> AppResult<()> {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let desired = spec(image, control, &routers);
+    let desired = spec(image, control, &routers, realtime);
     let replicas = i32::try_from(state.config.compute.http_router_replicas).unwrap_or(1).max(1);
 
     let mut tx = state.db.begin().await?;
@@ -214,7 +219,7 @@ mod tests {
     fn the_instance_reaches_the_control_plane_and_the_routers_only() {
         let control = SocketAddrV4::new(Ipv4Addr::new(10, 90, 0, 1), 8444);
         let routers = [Ipv4Addr::new(10, 90, 0, 3), Ipv4Addr::new(10, 90, 0, 1)];
-        let s = spec("ghcr.io/x/oxa-data:0.1.0", control, &routers);
+        let s = spec("ghcr.io/x/oxa-data:0.1.0", control, &routers, false);
         let egress = s.egress_to.clone().unwrap_or_default();
         let pairs: Vec<(String, u16)> = egress.into_iter().map(|e| (e.address, e.port)).collect();
         assert_eq!(
@@ -231,6 +236,6 @@ mod tests {
 
         // No more than the agent accepts.
         let many: Vec<Ipv4Addr> = (2..40).map(|i| Ipv4Addr::new(10, 90, 0, i)).collect();
-        assert_eq!(spec("i", control, &many).egress_to.map(|e| e.len()), Some(16));
+        assert_eq!(spec("i", control, &many, false).egress_to.map(|e| e.len()), Some(16));
     }
 }
