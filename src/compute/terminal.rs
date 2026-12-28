@@ -426,6 +426,16 @@ impl Between {
     }
 }
 
+/// Lets the kernel hold little of what a server does not take yet.
+pub fn hold_little(server: &TlsStream<TcpStream>) {
+    #[cfg(target_os = "linux")]
+    if let Err(err) = socket2::SockRef::from(server.get_ref().0).set_tcp_notsent_lowat(UNSENT) {
+        tracing::debug!(error = %err, "cannot limit how much of a stream the kernel holds");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = server;
+}
+
 /// Joins a client with the stream of its server, until one of them ends or `other` does. With that the stream is closed
 /// and the process ended. Whether it had started comes along.
 pub async fn join(
@@ -435,10 +445,7 @@ pub async fn join(
     pace: Pace,
     other: impl Future<Output = End>,
 ) -> (End, bool) {
-    #[cfg(target_os = "linux")]
-    if let Err(err) = socket2::SockRef::from(server.get_ref().0).set_tcp_notsent_lowat(UNSENT) {
-        tracing::debug!(error = %err, "cannot limit how much of a terminal's input the kernel holds");
-    }
+    hold_little(&server);
     let (from_server, mut to_server) = tokio::io::split(server);
     let from_server = Cursor::new(early).chain(from_server);
     let between = Between {
