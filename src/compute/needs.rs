@@ -11,8 +11,9 @@ use data_encoding::{BASE64, HEXLOWER};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
+use uuid::Uuid;
 
-use crate::compute::config::{ServiceConfig, is_service_name, is_within, kept_folder};
+use crate::compute::config::{ServiceConfig, is_service_name, is_within, kept_folder, parse_file};
 use crate::compute::model::{DeploymentNeeds, NeededAddon, NeededDisk, NeededVariable};
 use crate::compute::spec;
 use crate::crypto::fill_random;
@@ -163,13 +164,14 @@ async fn files<'a>(
     conn: &mut PgConnection,
     state: &AppState,
     env: &EnvRow,
-    services: &[DeploymentServiceRow],
+    deployment_id: Uuid,
     wants: &'a Wants,
     has: &Has,
 ) -> AppResult<Vec<Kept<'a>>> {
     if wants.disks.is_empty() {
         return Ok(Vec::new());
     }
+    let services = repo::compute::deployment_services(&mut *conn, &[deployment_id]).await?;
     let is_set = wants.disks.iter().flat_map(|of| of.variables.keys()).any(|name| has.contains_key(name));
     let values = if is_set {
         let sealed = repo::compute::sealed_variables(&mut *conn, env.id).await?;
@@ -179,9 +181,11 @@ async fn files<'a>(
     };
     let ran = repo::compute::services_that_ran(&mut *conn, env.project_id).await?;
     let mut rows = repo::compute::services_of_project(&mut *conn, env.project_id).await?;
-    // Beside a compose file nothing else has a disk, and what the last oxarium.toml says of them stays.
+    // Beside a compose file nothing else has a disk, and what this version's oxarium.toml says of them stays.
     let is_an_app = repo::apps::app(&mut *conn, env.project_id).await?.is_some();
-    let says = |row: &ServiceRow| row.config_keys_from_file.iter().any(|key| key == "disks");
+    let file = repo::compute::file_of_deployment(&mut *conn, deployment_id).await?.unwrap_or_default();
+    let file = parse_file(&file).unwrap_or_default();
+    let says = |row: &ServiceRow| file.services.get(&row.name).is_some_and(|service| service.sets("disks"));
     rows.retain(|row| !is_an_app && !says(row) && !ran.contains(&row.id));
 
     let mut files = Vec::new();
@@ -309,8 +313,7 @@ pub async fn will_make(
     {
         all.push("a PostgreSQL database".to_owned());
     }
-    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
-    for file in files(&mut *conn, state, env, &services, wants, &has).await? {
+    for file in files(&mut *conn, state, env, d.id, wants, &has).await? {
         if let (Some(service), Some(path)) = (&file.new, &file.of.path) {
             all.push(format!("a disk for {} at {path}", service.name));
         }
@@ -362,7 +365,7 @@ pub async fn settle(
             asked.extend(names.keys().map(ask));
         }
     }
-    for file in files(&mut *conn, state, env, &services, wants, &has).await? {
+    for file in files(&mut *conn, state, env, d.id, wants, &has).await? {
         let of = file.of;
         let service = services.iter().find(|service| service.service_name == of.service_name);
         if let (Some(_), Some(service), Some(path)) = (&file.new, service, &of.path) {

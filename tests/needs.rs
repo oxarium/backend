@@ -813,6 +813,20 @@ async fn code_with_its_data_in_a_file_asks_for_a_disk() {
     assert!(d["status_detail"].as_str().unwrap().starts_with("`web` is a static site, which has no disks"), "{d}");
 }
 
+/// Whoever says in the file that there is no disk gets none, whatever the code looks like.
+#[tokio::test]
+async fn a_file_that_says_no_disk_means_it() {
+    for (disks, made) in [("disks = {}\n", false), ("", true)] {
+        let shop = Shop::start().await;
+        let (id, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+        shop.brings(id, &format!("[services.web]\nkind = \"web\"\n{disks}")).await;
+        shop.ends(&build, built(in_a_file())).await;
+        assert_eq!(shop.ready(id).await["needs"]["disks"], file_of_web(made));
+        let expected = if made { json!({ "data": "/data" }) } else { json!({}) };
+        assert_eq!(shop.disks_of_web().await, expected);
+    }
+}
+
 /// With two of a kind nobody knows which one is meant, until somebody says it.
 #[tokio::test]
 async fn nobody_guesses_which_add_on_is_meant() {

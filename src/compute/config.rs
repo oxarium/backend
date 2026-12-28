@@ -636,6 +636,11 @@ pub struct FileService {
 }
 
 impl FileService {
+    /// Whether the table has this key, whatever the kind of the service is.
+    pub fn sets(&self, key: &str) -> bool {
+        self.raw.contains_key(key)
+    }
+
     /// Validates the table's keys for a service of `kind` (the file's kind,
     /// or the existing service's when the file names none).
     pub fn resolve(&mut self, name: &str, kind: ServiceKind) -> Result<(), FileError> {
