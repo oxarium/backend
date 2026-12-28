@@ -1,0 +1,487 @@
+//! Deployments that build what a compose file of the project's repository lists (apps.md "A compose file in a
+//! repository"): what somebody says about the file, what its build is told, and what becomes of what the build finds.
+//!
+//! The file and what lies beside it come with the build (`compose.json`). From then on it is an app like every other
+//! ([`crate::service::apps`]), some of whose images the build has made.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use http::StatusCode;
+use oxa_compose::{Plan, Repository, Wrong};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, PgExecutor};
+use uuid::Uuid;
+
+use crate::apps::images::{Images, Made, MadeImage};
+use crate::apps::repository::{self, Chosen, Pending};
+use crate::apps::source::{self, Draft, Source, SourceImage};
+use crate::apps::views::Space;
+use crate::compute::builds::{compose_file, show};
+use crate::compute::model::{DeploymentNeeds, NeededVariable, SourceInput};
+use crate::compute::{config, spec};
+use crate::domain::EnvironmentKind;
+use crate::effects::Effects;
+use crate::error::{AppError, AppFinding, AppResult, ErrorCode, FieldError};
+use crate::repo;
+use crate::repo::apps::AppRow;
+use crate::repo::builds::{BuildRow, InstanceBuild};
+use crate::repo::compute::{DeploymentRow, EnvRow};
+use crate::service::apps::{
+    Disks, Examined, Origin, Said, Wanted, changed_meanwhile, deploy, ensure_alone, examine, has_changed, known,
+    known_in, said, settings_text, space,
+};
+use crate::service::deployments::{Built, is_image};
+use crate::service::{AuditCtx, app_databases, variables};
+use crate::state::AppState;
+
+/// Which services start hangs on it, and so what is built.
+const PROFILES: &str = "COMPOSE_PROFILES";
+/// So often a finished build is fitted in when somebody else changes its project at the same time.
+const TRIES: usize = 3;
+
+fn conflict(detail: impl Into<String>) -> AppError {
+    AppError::conflict(ErrorCode::Conflict, detail)
+}
+
+// ------------------------------------------------------------------ what somebody says about it
+
+/// What whoever wants a deployment says about the compose file of its repository.
+#[derive(Default)]
+pub struct Asked {
+    file: Option<String>,
+    settings: Option<String>,
+    said: Said,
+}
+
+impl Asked {
+    /// `built`: the source is a repository or an archive of one. Another one has no such file.
+    pub fn read(source: &mut SourceInput, built: bool, errors: &mut Vec<FieldError>) -> Self {
+        let file = source.compose_file.take();
+        if !built {
+            if file.is_some() {
+                errors.push(FieldError::new("source.compose_file", "not_allowed"));
+            }
+            return Self::default();
+        }
+        if file.as_deref().is_some_and(|file| !repository::is_path(file)) {
+            errors.push(FieldError::new("source.compose_file", "invalid_format"));
+        }
+        let settings = settings_text(source.settings.take(), "source.", errors);
+        Self { file, settings, said: said(source.values.take(), source.managed.take(), errors) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.file.is_none() && self.settings.is_none() && self.said.managed.is_empty() && !self.has_values()
+    }
+
+    pub fn has_values(&self) -> bool {
+        !self.said.values.is_empty()
+    }
+}
+
+/// A preview would need disks and databases of its own for the whole file.
+pub(super) fn no_previews(file: &str) -> AppError {
+    conflict(format!("This project runs `{file}` of its repository, and such a project has no previews yet."))
+}
+
+/// What has been said about this file of a project's repository. None: the project does not run it.
+pub async fn chosen(
+    db: impl PgExecutor<'_>,
+    state: &AppState,
+    project_id: Uuid,
+    file: &str,
+) -> AppResult<Option<Chosen>> {
+    let row = repo::apps::project_compose(db, project_id).await?.filter(|row| row.file == file);
+    row.map(|row| Chosen::open(&state.keyring, project_id, &row)).transpose()
+}
+
+/// Why a project cannot run a compose file of its repository: that needs a project of its own.
+async fn in_the_way(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    app: Option<&AppRow>,
+    file: &str,
+) -> AppResult<Option<AppError>> {
+    if let Some(app) = app {
+        let what = if app.slug.is_some() { "is an app of the catalogue" } else { "runs a compose file of its own" };
+        return Ok(Some(conflict(format!("This project {what}. `{file}` needs another project."))));
+    }
+    if !repo::compute::services_of_project(&mut *conn, project_id).await?.is_empty() {
+        let detail = format!("This project has services of its own. `{file}` needs another project.");
+        return Ok(Some(conflict(detail)));
+    }
+    Ok(ensure_alone(conn, project_id).await.err())
+}
+
+/// Which compose file of its repository a deployment builds, and what counts for that from now on. None: the services
+/// of the project's code. `takes_back`: its caller wants those. The caller holds the environment.
+pub async fn settle(
+    conn: &mut PgConnection,
+    state: &AppState,
+    audit: &AuditCtx,
+    env: &EnvRow,
+    asked: Asked,
+    takes_back: bool,
+    by_token: bool,
+) -> AppResult<Option<String>> {
+    if asked.is_empty() && repo::apps::compose_file_of(&mut *conn, env.project_id).await?.is_none() {
+        return Ok(None);
+    }
+    repo::projects::lock(&mut *conn, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    let row = repo::apps::project_compose(&mut *conn, env.project_id).await?;
+    let app = repo::apps::app(&mut *conn, env.project_id).await?;
+    if takes_back {
+        if let (Some(row), Some(_)) = (&row, &app) {
+            let detail =
+                format!("This project runs `{}`. Other apps of its repository need another project.", row.file);
+            return Err(conflict(detail));
+        }
+        repo::apps::delete_project_compose(&mut *conn, env.project_id).await?;
+        return Ok(None);
+    }
+    let Asked { file, settings, said } = asked;
+    let Some(file) = file.or_else(|| row.as_ref().map(|row| row.file.clone())) else {
+        return Err(AppError::field("source.compose_file", "required"));
+    };
+    if env.kind != EnvironmentKind::Production {
+        return Err(no_previews(&file));
+    }
+    if row.is_none()
+        && let Some(why) = in_the_way(&mut *conn, env.project_id, app.as_ref(), &file).await?
+    {
+        return Err(why);
+    }
+
+    let before = match row.filter(|row| row.file == file) {
+        Some(row) => Some(Chosen::open(&state.keyring, env.project_id, &row)?),
+        None => None,
+    };
+    let mut now = before.clone().unwrap_or_default();
+    if let Some(text) = settings {
+        let (_, wrong) = source::settings(Some(&text), false);
+        if let Some(first) = wrong.first() {
+            let detail = first.to_string();
+            let findings = wrong.into_iter().map(AppFinding::from).collect();
+            return Err(AppError::compose(ErrorCode::ComposeNotSupported, detail, findings));
+        }
+        now.settings = Some(text);
+    }
+    now.managed.extend(said.managed);
+    // An API token's values for production wait for a person's yes, which comes after the build.
+    let token = audit.actor.id.filter(|_| by_token);
+    let there = if token.is_some() { repo::variables::keys(&mut *conn, env.id).await? } else { BTreeMap::new() };
+    let mut refused = Vec::new();
+    for (name, value) in &said.values {
+        let taken = if let Some(by) = token {
+            let build = now.pending.get(name).is_some_and(|before| before.by == by && before.build);
+            now.pending.insert(name.clone(), Pending { value: value.to_string(), by, build });
+            !there.contains_key(name)
+        } else {
+            now.pending.remove(name);
+            variables::put(conn, state, audit, env, name, value).await?
+        };
+        if !taken {
+            refused.push(FieldError::new(format!("values.{name}"), "not_allowed"));
+        }
+    }
+    if !refused.is_empty() {
+        return Err(AppError::validation(refused));
+    }
+    // A person has said yes to these.
+    now.pending.retain(|name, _| !there.contains_key(name));
+    if before.as_ref() != Some(&now) {
+        put(conn, state, env.project_id, &file, &now).await?;
+    }
+    Ok(Some(file))
+}
+
+async fn put(
+    conn: &mut PgConnection,
+    state: &AppState,
+    project_id: Uuid,
+    file: &str,
+    chosen: &Chosen,
+) -> AppResult<()> {
+    let sealed = chosen.seal(&state.keyring, project_id)?;
+    repo::apps::put_project_compose(&mut *conn, project_id, file, &sealed).await?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ its build
+
+/// What the spec of a build says about its compose file beside the name: the settings that lie over those of the
+/// repository, what the token that asked for it gave, and which profiles are on, whether builds see that name or not.
+pub async fn add_said(state: &AppState, b: &InstanceBuild, build: &mut Value) -> AppResult<()> {
+    let file = build["compose"]["file"].as_str().unwrap_or_default().to_owned();
+    let chosen = chosen(&state.db, state, b.project_id, &file).await?.unwrap_or_default();
+    build["compose"]["settings"] = json!(chosen.settings);
+    let listed = build["build_env_unseen"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut unseen: BTreeSet<String> = listed.map(str::to_owned).collect();
+    for (name, pending) in chosen.given_by(b.token_id) {
+        // A variable goes before it.
+        if unseen.contains(name) || build["build_env"].get(name).is_some() {
+            continue;
+        }
+        if pending.build || name == PROFILES {
+            build["build_env"][name] = json!(pending.value);
+        } else {
+            unseen.insert(name.clone());
+        }
+    }
+    let mut sealed = repo::compute::sealed_variables(&state.db, b.environment_id).await?;
+    sealed.retain(|(name, ..)| name == PROFILES);
+    if let Some((_, profiles)) = spec::open_variables(state, b.environment_id, sealed)?.into_iter().next() {
+        unseen.remove(PROFILES);
+        build["build_env"][PROFILES] = json!(profiles);
+    }
+    build["build_env_unseen"] = json!(unseen);
+    Ok(())
+}
+
+/// The repository has a compose file that is set up for Oxarium (an `oxarium.json` lies beside it): it is what its
+/// project runs, without a question. `false`: something is in the way, and nothing has changed.
+pub async fn take(conn: &mut PgConnection, state: &AppState, b: &BuildRow, file: &str) -> AppResult<bool> {
+    let Some(env) = repo::compute::environment(&mut *conn, b.environment_id).await? else { return Ok(false) };
+    if env.kind != EnvironmentKind::Production || !crate::apps::on(&state.config) {
+        return Ok(false);
+    }
+    repo::projects::lock(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
+    let app = repo::apps::app(&mut *conn, b.project_id).await?;
+    let others = repo::apps::compose_file_of(&mut *conn, b.project_id).await?;
+    if others.is_some() || in_the_way(&mut *conn, b.project_id, app.as_ref(), file).await?.is_some() {
+        return Ok(false);
+    }
+    put(conn, state, b.project_id, file, &Chosen::default()).await?;
+    repo::builds::set_compose_file(&mut *conn, b.deployment_id, file).await?;
+    Ok(true)
+}
+
+/// A build's compose file as its builder has read it.
+struct Read {
+    file: String,
+    chosen: Chosen,
+    draft: Draft,
+    /// The names in `draft.hidden` that stand in what is built.
+    open: BTreeSet<String>,
+    plan: Plan,
+}
+
+/// None: nobody can make a plan of it. The build has said why.
+async fn read(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &str) -> AppResult<Option<Read>> {
+    let Ok(found) = repository::read(found) else {
+        tracing::warn!(deployment = %b.deployment_id, "the compose file of a build cannot be read");
+        return Ok(None);
+    };
+    let env = repo::environments::inside(&mut *conn, b.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let mut known = known_in(&mut *conn, state, &env, false).await?;
+    let chosen = chosen(&mut *conn, state, b.project_id, &found.file).await?.unwrap_or_default();
+    known.gave(chosen.given_by(b.token_id));
+    let shown = repo::variables::for_a_build(&mut *conn, b.environment_id).await?;
+    let mut hidden: BTreeSet<String> =
+        shown.into_iter().filter(|variable| variable.value_sealed.is_none()).map(|variable| variable.key).collect();
+    hidden.extend(known.own.iter().filter(|(_, build)| !**build).map(|(name, _)| name.clone()));
+    hidden.remove(PROFILES);
+    let file = found.file.clone();
+    let mut draft = Draft {
+        compose: found.compose.clone(),
+        settings: source::settings(chosen.over(found.settings.as_deref()).as_deref(), false).0,
+        kept: known.kept,
+        managed: chosen.managed_beside(&known.placed),
+        placed: known.placed,
+        databases: app_databases::available(state),
+        names: known.names,
+        repository: Some(Arc::new(found)),
+        ..Draft::default()
+    };
+    let whole = std::mem::take(&mut draft.kept);
+    draft.kept =
+        whole.iter().filter(|(name, _)| !hidden.contains(*name)).map(|(n, v)| (n.clone(), v.clone())).collect();
+    draft.hidden = hidden;
+    let Ok(plan) = draft.plan() else { return Ok(None) };
+    let open = plan.services.iter().filter_map(|service| service.build.as_ref()).flat_map(|build| build.open.clone());
+    Ok(Some(Read { file, chosen, open: open.collect(), plan, draft: Draft { kept: whole, ..draft } }))
+}
+
+/// A build has ended before it began, because it does not see names that stand in what it builds. Those become
+/// visible for builds, as they do with the `build_env` of an `oxarium.toml`, and passwords that Oxarium makes are made
+/// now. `false`: nothing of that is new. Who has to wait for a yes shows a build nothing more before that one, only
+/// what it gave itself.
+pub async fn open(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &str) -> AppResult<bool> {
+    let Some(Read { file, mut chosen, open, plan, .. }) = read(&mut *conn, state, b, found).await? else {
+        return Ok(false);
+    };
+    let env = repo::compute::environment(&mut *conn, b.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let audit = AuditCtx::system();
+    let (mut any, mut own, mut names) = (false, false, Vec::new());
+    for name in open {
+        if let Some((_, secret)) = plan.make.iter().find(|(made, _)| *made == name) {
+            any |= variables::make(&mut *conn, state, &audit, &env, &name, &source::made(*secret)?).await?;
+            names.push(name);
+        } else if let Some(pending) = chosen.pending.get_mut(&name).filter(|pending| Some(pending.by) == b.token_id) {
+            own |= !std::mem::replace(&mut pending.build, true);
+        } else if !b.needs_approval {
+            names.push(name);
+        }
+    }
+    if own {
+        put(&mut *conn, state, b.project_id, &file, &chosen).await?;
+    }
+    Ok(!names.is_empty() && show(&mut *conn, b, &names, &file).await? || any || own)
+}
+
+/// A build with a compose file has failed. What it has found stays until the next one ends, so that somebody can say
+/// what is missing in it. That is the answer, once the project runs this file.
+pub async fn found(conn: &mut PgConnection, state: &AppState, b: &BuildRow, found: &str) -> AppResult<DeploymentNeeds> {
+    let sealed = repository::seal_found(&state.keyring, b.deployment_id, found)?;
+    repo::apps::put_found(&mut *conn, b.environment_id, b.deployment_id, &sealed).await?;
+    let mut needs = DeploymentNeeds::default();
+    if compose_file(&b.source).is_none() {
+        return Ok(needs);
+    }
+    let Some(Read { open, chosen, mut draft, .. }) = read(&mut *conn, state, b, found).await? else {
+        return Ok(needs);
+    };
+    // The next build of the same token sees what it gave.
+    let is_own = |name: &String| chosen.given_by(b.token_id).any(|(own, _)| own == name);
+    needs.build = open.into_iter().filter(|name| draft.hidden.contains(name) && !is_own(name)).collect();
+    draft.hidden.clear();
+    if let Ok(plan) = draft.plan() {
+        let missing = plan.wrong.into_iter().filter(|(_, wrong)| *wrong == Wrong::Missing);
+        needs.variables = missing.map(|(key, _)| NeededVariable { key, example: String::new() }).collect();
+    }
+    Ok(needs)
+}
+
+// ------------------------------------------------------------------ what it has made
+
+/// `status_message` and `status_detail` of a deployment that fails.
+type Failure = (&'static str, String);
+
+/// A build has ended well: its deployment gets what the file starts, with the images that the build has made and those
+/// of others. `Some`: why it fails instead. Err: nothing has happened, and another try may go well.
+pub async fn release(state: &AppState, b: &BuildRow, built: Built) -> AppResult<Option<Failure>> {
+    let Some(found) = built.compose.as_deref().and_then(|text| repository::read(text).ok()) else {
+        return Ok(Some(("build_failed", "the build has left no compose file behind that can be read".to_owned())));
+    };
+    let found = Arc::new(found);
+    let Some(row) = repo::compute::deployment(&state.db, b.deployment_id).await? else { return Ok(None) };
+    let env = repo::compute::environment(&state.db, b.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let made = match made(state, b, &env, &found, built) {
+        Ok(made) => made,
+        Err(detail) => return Ok(Some(("build_failed", detail))),
+    };
+    for _ in 0..TRIES {
+        match fit_in(state, b, &row, &found, made.clone()).await {
+            Err(err) if has_changed(&err) => {}
+            Err(err) if err.status().is_client_error() && err.status() != StatusCode::TOO_MANY_REQUESTS => {
+                let detail = err.detail().unwrap_or("The compose file cannot be deployed.").to_owned();
+                return Ok(Some(("config_invalid", detail)));
+            }
+            answer => return answer,
+        }
+    }
+    Err(changed_meanwhile())
+}
+
+/// The images of a build as servers pull them. Err: what is wrong with its report.
+fn made(state: &AppState, b: &BuildRow, env: &EnvRow, found: &Repository, built: Built) -> Result<Made, String> {
+    let registry = state.config.compute.registry_host.as_deref().unwrap_or_default();
+    let mut images = BTreeMap::new();
+    for service in built.services {
+        let image = format!("{registry}/{}/{}@{}", env.project_ref, service.name, service.digest);
+        if !config::is_service_name(&service.name) || !is_image(&image) {
+            return Err("the build's report names an image that cannot be".to_owned());
+        }
+        let of_it = found.builds.values().find(|build| build.image == service.name);
+        let config = of_it.and_then(|build| build.config.as_ref()).map(source::config_of_image).unwrap_or_default();
+        let bytes = service.image_bytes.unwrap_or_default();
+        let image = SourceImage { text: String::new(), image, bytes, config };
+        images.insert(service.name, MadeImage { image, duration_ms: service.duration_ms });
+    }
+    Ok(Made { deployment_id: b.deployment_id, location: built.location, images })
+}
+
+/// What stands in the way of a file whose images are built, in words for a person.
+fn refusal(app: &Examined, file: &str) -> Option<Failure> {
+    let why = app.refuse(&Space::default()).err()?;
+    let missing: Vec<&str> = app.plan.wrong.iter().map(|(name, _)| name.as_str()).collect();
+    let detail = match why.code() {
+        ErrorCode::ValidationFailed if !missing.is_empty() => {
+            format!("`{file}` needs a value for {}", missing.join(", "))
+        }
+        _ => format!("`{file}`: {}", why.detail().unwrap_or("it cannot run here")),
+    };
+    Some(("config_invalid", detail))
+}
+
+/// A service of the file whose image the build should have made and has not, by its name in the file.
+fn unmade(app: &Examined) -> Option<&str> {
+    let made = app.made.as_ref()?;
+    let lacks = |name: &String| !made.images.contains_key(name);
+    let service = app.plan.services.iter().find(|service| service.built.as_ref().is_some_and(lacks))?;
+    Some(&service.compose_name)
+}
+
+async fn fit_in(
+    state: &AppState,
+    b: &BuildRow,
+    row: &DeploymentRow,
+    found: &Arc<Repository>,
+    made: Made,
+) -> AppResult<Option<Failure>> {
+    let not_there = || format!("the project does not run `{}` any more", found.file);
+    let env = repo::environments::inside(&state.db, b.environment_id).await?.ok_or_else(AppError::not_found)?;
+    let by_token = row.created_by_type == "token";
+    let Some(chosen) = chosen(&state.db, state, b.project_id, &found.file).await? else {
+        return Ok(Some(("config_invalid", not_there())));
+    };
+    let mut known = known(state, &env, by_token).await?;
+    known.gave(chosen.given_by(b.token_id));
+    let older = known.source.as_ref().map(Source::images_of_others).unwrap_or_default();
+    // A push is about the code. Whoever asks for a deployment wants what the names of the images mean today.
+    let same = if row.created_by_type == "system" { older.clone() } else { Images::new() };
+    let origin = Origin {
+        compose: found.compose.clone(),
+        settings: chosen.over(found.settings.as_deref()),
+        images: same,
+        older,
+        repository: Some(Arc::clone(found)),
+        made: Some(made),
+        ..Origin::default()
+    };
+    let said = Said { managed: chosen.managed_beside(&known.placed), ..Said::default() };
+    let update = known.newest.is_some();
+    // Nobody waits for an answer: the project itself pays for the questions to registries.
+    let app = examine(state, Some(b.project_id), origin, known, said).await?;
+    if let Some(failure) = refusal(&app, &found.file) {
+        return Ok(Some(failure));
+    }
+    if let Some(name) = unmade(&app) {
+        return Ok(Some(("build_failed", format!("the build has left no image behind for `{name}`"))));
+    }
+    if let Some(full) = space(state, b.workspace_id, &app.plan, update).await?.error {
+        return Ok(Some(("insufficient_capacity", full.message)));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let Some(env) = repo::compute::lock_environment(&mut tx, b.environment_id).await? else { return Ok(None) };
+    repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
+    // Canceled, or a newer one has come.
+    if repo::compute::lock_building(&mut tx, b.deployment_id).await?.is_none() {
+        return Ok(None);
+    }
+    ensure_alone(&mut *tx, env.project_id).await?;
+    if self::chosen(&mut *tx, state, env.project_id, &found.file).await?.as_ref() != Some(&chosen) {
+        return Err(changed_meanwhile());
+    }
+    // What was said about its disks when somebody asked for it.
+    let disks = repo::app_backups::update(&mut *tx, b.deployment_id).await?;
+    let disks = disks.map(|said| Disks { without_backup: said.without_backup, empty: said.empty_disks });
+    let audit = AuditCtx::new(row.created_by(), None);
+    let disks = disks.unwrap_or_default();
+    let wanted = Wanted { audit: &audit, by_token, approved: false, git: row.git.clone(), disks };
+    deploy(&mut tx, state, &env, &app, wanted).await?;
+    Effects { attention: vec![env.id], ..Effects::default() }.commit(state, tx).await?;
+    Ok(None)
+}

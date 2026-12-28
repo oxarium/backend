@@ -37,6 +37,8 @@ use crate::repo::audit::Resource;
 use crate::repo::compute::{DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow, ServiceRow, ShownDeployment};
 use crate::repo::{self};
 use crate::service::AuditCtx;
+use crate::service::app_builds::{self, Asked};
+use crate::service::apps::Disks;
 use crate::service::environments::environment_access;
 use crate::service::projects::access_within;
 use crate::state::AppState;
@@ -86,6 +88,7 @@ fn view(shown: ShownDeployment, services: &[DeploymentServiceRow]) -> Deployment
             kind: row.source_type,
             deployment_id: row.source_deployment_id,
             source_kind: row.source_kind,
+            compose_file: shown.compose_file,
         },
         trigger: row.trigger,
         git: row.git,
@@ -162,6 +165,8 @@ struct Planned {
     runtime: String,
     config: Value,
     reused: bool,
+    /// The deployment's own build has made it.
+    built: bool,
     /// What a build decided (`None` for images built elsewhere).
     builder: Option<String>,
     framework: Option<String>,
@@ -225,7 +230,7 @@ async fn insert_plan(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>)
         Some((id, _)) => {
             let failed = message.zip(detail);
             let (command, wants) = (plan.release_command.as_ref(), plan.wants.as_ref());
-            repo::compute::fill_deployment(conn, id, failed, plan.config_text, command, wants)
+            repo::compute::fill_deployment(conn, id, failed, plan.config_text, command, wants, plan.app_source_id)
                 .await?
                 .ok_or_else(AppError::not_found)?
         }
@@ -316,7 +321,7 @@ async fn attach(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>, row:
                 kind: s.kind,
                 // Built outside the platform or by an earlier deployment,
                 // unless this deployment's own build made it.
-                location: plan.fill.map_or("external", |(_, location)| location),
+                location: plan.fill.filter(|_| s.built).map_or("external", |(_, location)| location),
                 builder: s.builder.as_deref(),
                 framework: s.framework.as_deref(),
                 runtime: &s.runtime,
@@ -328,7 +333,7 @@ async fn attach(conn: &mut PgConnection, state: &AppState, plan: &Plan<'_>, row:
             },
         )
         .await?;
-        if plan.fill.is_some() {
+        if s.built {
             repo::builds::mark_built(&mut *conn, row.id, s.service_id, s.duration_ms).await?;
         }
     }
@@ -367,7 +372,7 @@ async fn audit_created(
     Ok(())
 }
 
-fn is_image(image: &str) -> bool {
+pub(super) fn is_image(image: &str) -> bool {
     let Some((repository, digest)) = image.rsplit_once("@sha256:") else { return false };
     image.len() <= IMAGE_MAX
         && digest.len() == 64
@@ -578,6 +583,7 @@ pub async fn create(
     };
     let needs_build = matches!(source.kind.as_deref(), Some("git" | "upload"));
     let mut errors = Vec::new();
+    let compose = Asked::read(&mut source, needs_build, &mut errors);
     let file = of_a_file.then(|| crate::service::apps::Given::read(&mut source, &mut errors));
     // `preview { branch }` on the production environment: the deployment
     // goes to that branch's preview environment.
@@ -624,6 +630,10 @@ pub async fn create(
     if empty_disks && of_a_file {
         errors.push(FieldError::new("empty_disks", "not_allowed"));
     }
+    let without_backup = req.without_backup.unwrap_or_default();
+    if without_backup && !needs_build {
+        errors.push(FieldError::new("without_backup", "not_allowed"));
+    }
     let apps = req.apps.unwrap_or_default();
     if !apps.is_empty() {
         access.require_in_project(Action::ServiceWrite, env_ref.project_id)?;
@@ -631,6 +641,20 @@ pub async fn create(
             errors.push(FieldError::new("apps", "not_allowed"));
         } else if apps.len() > choice::MAX_APPS {
             errors.push(FieldError::new("apps", "too_many"));
+        }
+    }
+    if !compose.is_empty() {
+        if compose.has_values() {
+            access.require_in_project(Action::VariableWrite, env_ref.project_id)?;
+        }
+        if !crate::apps::on(&state.config) {
+            errors.push(FieldError::new("source.compose_file", "not_allowed"));
+        }
+        for (name, _) in [("apps", !apps.is_empty()), ("preview", req.preview.is_some())].into_iter().filter(|x| x.1) {
+            errors.push(FieldError::new(name, "not_allowed"));
+        }
+        if errors.is_empty() {
+            builds::ensure_compose(state).await?;
         }
     }
     if source.config.as_ref().is_some_and(|c| c.len() > config::FILE_MAX_BYTES) {
@@ -662,7 +686,8 @@ pub async fn create(
     }
     if let Some(build) = upload {
         let by_token = caller.principal.is_token();
-        return create_build(state, by_token, &audit, &env_ref, build, Begin { git, empty_disks, apps }).await;
+        let begin = Begin { git, disks: Disks { without_backup, empty: empty_disks }, apps, compose };
+        return create_build(state, by_token, &audit, &env_ref, build, begin).await;
     }
     if let Some(file) = file {
         let id = crate::service::apps::deploy_file(state, caller, &access, &env_ref, file, git).await?;
@@ -734,6 +759,8 @@ pub struct Built {
     pub config: Option<String>,
     pub migrations: Vec<(String, String)>,
     pub seed: Option<String>,
+    /// The compose file whose services they are, with what lies beside it ([`crate::service::app_builds`]).
+    pub compose: Option<String>,
     pub location: String,
 }
 
@@ -920,6 +947,7 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                     runtime: built.map_or_else(|| spec::CONTAINER_RUNTIME.to_owned(), |b| b.runtime.clone()),
                     config: as_built(&row.config, built),
                     reused: false,
+                    built: built.is_some(),
                     builder: built.and_then(|b| b.builder.clone()),
                     framework: built.and_then(|b| b.framework.clone()),
                     start: built.and_then(|b| b.start.clone()),
@@ -1015,6 +1043,10 @@ pub struct AppService {
     pub image: String,
     pub image_bytes: i64,
     pub config: Value,
+    /// The deployment's own build has made its image,
+    pub built: bool,
+    /// and took so long.
+    pub duration_ms: Option<i64>,
 }
 
 /// The services that a compose file starts together ([`crate::service::apps`]).
@@ -1026,6 +1058,8 @@ pub struct App {
     pub approved: bool,
     pub lost_disks: Lost,
     pub git: Option<Value>,
+    /// The deployment whose build has made some of the images, and where that was. None: a new one.
+    pub fill: Option<(Uuid, String)>,
 }
 
 /// Records their deployment. The caller holds the environment's lock and has written the source.
@@ -1045,11 +1079,12 @@ pub async fn release_app(
         runtime: spec::CONTAINER_RUNTIME.to_owned(),
         config: service.config,
         reused: false,
+        built: service.built,
         builder: None,
         framework: None,
         start: None,
         image_bytes: Some(service.image_bytes),
-        duration_ms: None,
+        duration_ms: service.duration_ms,
     };
     let by_setting = repo::settings::production_needs_approval(&mut *conn, env.shown_project()).await?;
     let plan = Plan {
@@ -1068,10 +1103,12 @@ pub async fn release_app(
         failure: None,
         services: app.services.into_iter().map(planned).collect(),
         by: &audit.actor,
-        fill: None,
+        fill: app.fill.as_ref().map(|(id, location)| (*id, location.as_str())),
     };
     let row = insert_plan(&mut *conn, state, &plan).await?;
-    audit_created(conn, audit, env, &row, "deployment.created", json!({ "services": names })).await?;
+    if app.fill.is_none() {
+        audit_created(conn, audit, env, &row, "deployment.created", json!({ "services": names })).await?;
+    }
     Ok(row)
 }
 
@@ -1107,8 +1144,8 @@ pub async fn fill_built(state: &AppState, deployment_id: Uuid, built: Built) -> 
         let mut tx = state.db.begin().await?;
         repo::compute::lock_environment(&mut tx, env.id).await?;
         if repo::compute::lock_building(&mut tx, deployment_id).await?.is_some() {
-            repo::compute::fill_deployment(&mut tx, deployment_id, Some(("config_invalid", &detail)), None, None, None)
-                .await?;
+            let failed = Some(("config_invalid", detail.as_str()));
+            repo::compute::fill_deployment(&mut tx, deployment_id, failed, None, None, None, None).await?;
             audit_created(
                 &mut tx,
                 &AuditCtx::system(),
@@ -1213,9 +1250,11 @@ async fn build_source(
 struct Begin {
     /// The commit that its caller names.
     git: Option<Value>,
-    empty_disks: bool,
+    disks: Disks,
     /// Apps of the repository that become services before it.
     apps: Vec<String>,
+    /// The compose file of the repository that runs instead.
+    compose: Asked,
 }
 
 /// Creates a deployment that waits for its upload (`awaiting_upload`) or,
@@ -1233,6 +1272,16 @@ async fn create_build(
     let env = repo::compute::lock_environment(&mut tx, env_ref.id).await?.ok_or_else(AppError::not_found)?;
     // Refused before building, not after (the fill checks again, in `insert_plan`).
     crate::platform::free::ensure_active_room(&mut tx, state, env.workspace_id, env.shown_project()).await?;
+    let takes_back = !begin.apps.is_empty();
+    let file = app_builds::settle(&mut tx, state, audit, &env, begin.compose, takes_back, by_token).await?;
+    if let Some(file) = &file {
+        let lost = if begin.disks.empty { Lost::BeginEmpty } else { Lost::Refused };
+        restores::may_begin(&mut tx, &env, lost).await?;
+        build.stored["compose_file"] = json!(file);
+    } else if begin.disks.without_backup {
+        // Nothing waits for a backup of services that were made one by one.
+        return Err(AppError::field("without_backup", "not_allowed"));
+    }
     if !begin.apps.is_empty() {
         choice::settle(&mut tx, audit, &env, &begin.apps).await?;
     }
@@ -1257,8 +1306,10 @@ async fn create_build(
         fill: None,
     };
     let row = insert_new(&mut tx, &plan, status, None, None).await?;
-    if begin.empty_disks {
+    if begin.disks.empty {
         begin_empty(&mut tx, &env, row.id).await?;
+    } else if begin.disks.without_backup {
+        repo::app_backups::insert_update(&mut *tx, row.id, true, false).await?;
     }
     repo::compute::close_superseded_approvals(&mut *tx, env.id, row.id).await?;
     repo::compute::supersede_open(&mut *tx, env.id, row.id).await?;
@@ -1279,7 +1330,11 @@ async fn create_build(
         },
     )
     .await?;
-    audit_created(&mut tx, audit, &env, &row, "deployment.created", json!({ "source": source_type })).await?;
+    let mut said = json!({ "source": source_type });
+    if let Some(file) = &file {
+        said["compose_file"] = json!(file);
+    }
+    audit_created(&mut tx, audit, &env, &row, "deployment.created", said).await?;
     tx.commit().await?;
     let upload = match build.size {
         Some(size) => {
@@ -1312,6 +1367,7 @@ fn reuse(services: &[DeploymentServiceRow]) -> Vec<Planned> {
                 runtime: s.runtime.clone().unwrap_or_else(|| spec::CONTAINER_RUNTIME.to_owned()),
                 config: s.config.clone(),
                 reused: true,
+                built: false,
                 builder: None,
                 framework: s.framework.clone(),
                 start: None,
@@ -1549,6 +1605,7 @@ pub async fn restart_locked(
                 runtime: r.runtime.clone().unwrap_or_else(|| spec::CONTAINER_RUNTIME.to_owned()),
                 config: r.config.clone(),
                 reused: true,
+                built: false,
                 builder: None,
                 framework: None,
                 start: None,
@@ -1775,7 +1832,7 @@ pub async fn deploy_git(
 ) -> AppResult<Uuid> {
     let env_ref = repo::environments::get_ref(&state.db, environment_id).await?.ok_or_else(AppError::not_found)?;
     let build = BuildSource { stored, size: None, shown: None };
-    let begin = Begin { git: Some(git), empty_disks: false, apps: Vec::new() };
+    let begin = Begin { git: Some(git), disks: Disks::default(), apps: Vec::new(), compose: Asked::default() };
     let created = create_build(state, false, &AuditCtx::system(), &env_ref, build, begin).await?;
     repo::github::set_trigger(&state.db, created.deployment.id, trigger).await?;
     Ok(created.deployment.id)
