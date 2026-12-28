@@ -190,6 +190,7 @@ impl Draft {
             addresses: &self.addresses,
             images: &self.images,
             images_of: &self.images_of,
+            ..Given::default()
         };
         Plan::of(&self.compose, &given)
     }
