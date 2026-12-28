@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+pub mod sockets;
+
 /// The Postgres of the tests. Without one a test does nothing, but in CI it fails: nothing is skipped there.
 pub fn pg() -> Option<String> {
     let addr = std::env::var("OXA_DATA_TEST_PG").ok();
@@ -39,6 +41,7 @@ pub const SECRET: &str = "oxs_common_test_key";
 
 pub struct Direct {
     addr: String,
+    database: String,
 }
 
 impl Dial for Direct {
@@ -46,7 +49,8 @@ impl Dial for Direct {
 
     async fn dial(&self) -> Result<Conn<TcpStream>, ConnError> {
         let stream = conn::open(self.addr.parse().unwrap(), oxa_data::Receive::Little).await?;
-        Conn::start(stream, &[("user", "postgres"), ("database", "postgres"), ("application_name", "oxa-data-test")])
+        let database = &*self.database;
+        Conn::start(stream, &[("user", "postgres"), ("database", database), ("application_name", "oxa-data-test")])
             .await
     }
 }
@@ -66,6 +70,7 @@ impl Cancel for DirectCancel {
 
 pub struct Straight {
     addr: String,
+    database: String,
     cancel: Arc<DirectCancel>,
 }
 
@@ -74,7 +79,7 @@ impl Connect for Straight {
     type C = DirectCancel;
 
     fn dialer(&self, _db_ref: &str, _login: Login) -> Direct {
-        Direct { addr: self.addr.clone() }
+        Direct { addr: self.addr.clone(), database: self.database.clone() }
     }
 
     fn canceller(&self) -> Arc<DirectCancel> {
@@ -84,22 +89,19 @@ impl Connect for Straight {
 
 /// A connection of the test's own.
 pub async fn admin(addr: &str) -> Conn<TcpStream> {
+    admin_of(addr, "postgres").await
+}
+
+/// The same to another database.
+pub async fn admin_of(addr: &str, database: &str) -> Conn<TcpStream> {
     let stream = TcpStream::connect(addr).await.unwrap();
-    Conn::start(stream, &[("user", "postgres"), ("database", "postgres")]).await.unwrap()
+    Conn::start(stream, &[("user", "postgres"), ("database", database)]).await.unwrap()
 }
 
 /// The API's roles, the version it asks for and the function a level calls past its cap. As on a server nobody
 /// but the superuser lists what is prepared.
 pub async fn platform(admin: &mut Conn<TcpStream>) {
-    let sql = "DO $$BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        DO $$BEGIN CREATE ROLE test_owner NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END$$; \
-        REVOKE ALL ON pg_prepared_statements FROM PUBLIC; REVOKE ALL ON FUNCTION pg_prepared_statement() FROM PUBLIC; \
-        CREATE SCHEMA IF NOT EXISTS _platform; \
-        CREATE OR REPLACE FUNCTION _platform.data_api_version() RETURNS text LANGUAGE sql AS $$SELECT 'e:1'$$; \
-        CREATE SCHEMA IF NOT EXISTS auth; GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role";
-    run_sql(admin, sql).await;
+    run_sql(admin, include_str!("../platform.sql")).await;
     run_sql(admin, oxa_data::plan::EMBED_TOO_LARGE_SQL).await;
 }
 
@@ -140,9 +142,14 @@ impl Signer {
 
     /// A token of project `name`, good for an hour, with `metadata` as the text of its `user_metadata`.
     pub fn token(&self, name: &str, metadata: &str) -> String {
+        self.token_of(name, "u1", metadata)
+    }
+
+    /// The same for the person `sub`.
+    pub fn token_of(&self, name: &str, sub: &str, metadata: &str) -> String {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let claims = format!(
-            r#"{{"iss":"https://{name}.apps.test/auth/v1","aud":"authenticated","iat":{now},"exp":{},"sub":"u1","session_id":"s1","role":"authenticated","user_metadata":{metadata}}}"#,
+            r#"{{"iss":"https://{name}.apps.test/auth/v1","aud":"authenticated","iat":{now},"exp":{},"sub":"{sub}","session_id":"s1","role":"authenticated","user_metadata":{metadata}}}"#,
             now + 3600
         );
         let header = BASE64URL_NOPAD.encode(br#"{"alg":"ES256","kid":"k1"}"#);
@@ -179,7 +186,13 @@ pub fn service_with(
 
 /// Connections to `addr` itself, without a DB router.
 pub fn straight(addr: &str) -> Straight {
-    Straight { addr: addr.to_owned(), cancel: Arc::new(DirectCancel { addr: addr.to_owned() }) }
+    straight_to(addr, "postgres")
+}
+
+/// The same to another database.
+pub fn straight_to(addr: &str, database: &str) -> Straight {
+    let cancel = Arc::new(DirectCancel { addr: addr.to_owned() });
+    Straight { addr: addr.to_owned(), database: database.to_owned(), cancel }
 }
 
 /// What the control plane says of these projects.
