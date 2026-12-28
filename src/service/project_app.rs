@@ -145,6 +145,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
     let runtimes = repo::compute::runtimes_of_environment(&mut *conn, environment_id).await?;
     let primary = repo::domains::primary_domains(&mut *conn, environment_id).await?;
     let disks = repo::apps::volumes(&mut *conn, environment_id).await?;
+    let file = repo::apps::compose_file_of(&mut *conn, project.id).await?;
 
     // Shown is what serves; an app that never has is shown as it will be.
     let serving = versions.iter().find(|version| version.row.serves);
@@ -172,6 +173,7 @@ pub async fn get(state: &AppState, caller: &Caller, project_id: Uuid) -> AppResu
     });
     let notes = plan.map(|plan| plan.notes.iter().cloned().map(AppFinding::from)).into_iter().flatten();
     Ok(ProjectApp {
+        file,
         name: app.name.unwrap_or(project.name),
         revision: shown.and_then(|version| version.row.source.revision.clone()),
         update: newer(entry.as_deref(), &versions),

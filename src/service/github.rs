@@ -616,6 +616,10 @@ pub async fn link(
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
     repo::git::delete(&mut *tx, project.id).await?;
+    let before = repo::github::link(&mut *tx, project.id).await?;
+    if before.is_none_or(|before| before.repository != repository) {
+        repo::apps::drop_unused_compose(&mut *tx, project.id).await?;
+    }
     let new = repo::github::NewLink {
         project_id: project.id,
         workspace_id: project.workspace_id,
@@ -788,7 +792,7 @@ async fn deploy(
     };
     let environment_id = if branch == link.production_branch {
         production.id
-    } else if preview_allowed {
+    } else if preview_allowed && repo::apps::compose_file_of(&state.db, link.project_id).await?.is_none() {
         let production =
             repo::environments::get_ref(&state.db, production.id).await?.ok_or_else(AppError::not_found)?;
         crate::service::previews::find_or_create(state, &AuditCtx::system(), &production, branch).await?
