@@ -77,6 +77,11 @@ pub fn new_project_ref() -> AppResult<String> {
     Ok(first + &random_string(9, b"abcdefghijklmnopqrstuvwxyz0123456789")?)
 }
 
+/// The name of a sandbox's port: `sbx-` and 16 characters, too many to find one by trying or to have one twice.
+pub fn new_sandbox_label() -> AppResult<String> {
+    Ok(format!("sbx-{}", random_string(16, CROCKFORD)?))
+}
+
 /// Temporary login name `s_<8 base32>` (Crockford alphabet, lower case).
 pub fn new_db_login() -> AppResult<String> {
     Ok(format!("s_{}", random_string(8, CROCKFORD)?))
@@ -611,6 +616,8 @@ pub struct Keyring {
     previous_file_link_keys: Vec<[u8; 32]>,
     /// MAC key of commands that wait for a person's yes (`service/commands.rs`).
     command_key: [u8; 32],
+    /// What the keys of sandboxes' ports are made from (`service/sandbox_ports.rs`).
+    sandbox_port_key: [u8; 32],
 }
 
 impl Keyring {
@@ -627,6 +634,7 @@ impl Keyring {
             file_link_key: file_link(current),
             previous_file_link_keys: previous.iter().map(file_link).collect(),
             command_key: derive(&current.key, b"service-command/v1"),
+            sandbox_port_key: derive(&current.key, b"sandbox-port/v1"),
         }
     }
 
@@ -645,6 +653,13 @@ impl Keyring {
     /// The MAC of a command that waits for a person's yes, secrets included: with it alone nobody can try values.
     pub fn command_mac<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
         mac_of(&self.command_key, parts)
+    }
+
+    /// What opens the address of this port of a sandbox. It is noted nowhere: whoever may ask for it gets it again. With
+    /// another encryption key it is another one.
+    pub fn sandbox_port_key(&self, sandbox_id: Uuid, port: u16) -> String {
+        let key = mac_of(&self.sandbox_port_key, [sandbox_id.as_bytes().as_slice(), port.to_be_bytes().as_slice()]);
+        BASE64URL_NOPAD.encode(&key)
     }
 
     /// The key the HTTP routers verify `X-Oxarium-Source` with: derived from

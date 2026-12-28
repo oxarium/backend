@@ -461,7 +461,7 @@ pub(super) async fn reach(state: &AppState, who: &Who, id: Uuid) -> AppResult<Fo
     Ok(found)
 }
 
-/// One that they may go into: for a command, a terminal, a file or more time. It may be starting still.
+/// One that they may go into: for a command, a terminal, a file, a port or more time. It may be starting still.
 pub(super) async fn enter(state: &AppState, who: &Who, id: Uuid) -> AppResult<Found> {
     let found = reach(state, who, id).await?;
     if found.sandbox.state == "ended" { Err(ended(&found.sandbox)) } else { Ok(found) }

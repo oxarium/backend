@@ -80,6 +80,8 @@ pub enum ErrorCode {
     NoRoom,
     SandboxEnded,
     SandboxStarting,
+    /// There is no name that a port of a sandbox could have.
+    NoAddress,
     AgentOutdated,
     OtherConsole,
     PreviewLimit,
@@ -210,6 +212,7 @@ impl ErrorCode {
             Self::NoRoom => "no_room",
             Self::SandboxEnded => "sandbox_ended",
             Self::SandboxStarting => "sandbox_starting",
+            Self::NoAddress => "no_address",
             Self::AgentOutdated => "agent_outdated",
             Self::OtherConsole => "other_console",
             Self::PreviewLimit => "preview_limit",
