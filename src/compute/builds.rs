@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
 
-use crate::compute::builders::{self, CannotBuild, Limits};
+use crate::compute::builders::{self, CannotBuild, Limits, Memory};
 use crate::compute::model::DeploymentNeeds;
 use crate::compute::needs::{self, Wants};
 use crate::compute::{choice, config, hostnames, logs};
@@ -51,6 +51,8 @@ const SPEC_VALID: Duration = Duration::from_secs(3600);
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// A build waits this long for a node with room, from the end of the last one before it.
 const WAIT_FOR_NODE: time::Duration = time::Duration::minutes(10);
+/// After the end of a build its server has said by then how much is free without it.
+const FREE_IS_KNOWN: time::Duration = time::Duration::seconds(30);
 /// After `timeout_s` the agent stops the build; this is how much longer the
 /// control plane waits for its report.
 const REPORT_GRACE: time::Duration = time::Duration::seconds(120);
@@ -60,12 +62,13 @@ const FAILURES: [&str; 7] = [
     "start_command_required",
     "source_fetch_failed",
     "build_failed",
-    "build_out_of_memory",
+    OUT_OF_MEMORY,
     "build_timeout",
 ];
 
 /// The project's file lists variables for its builds that this one was not given.
 const MISSED: &str = "build_env_missed";
+const OUT_OF_MEMORY: &str = "build_out_of_memory";
 /// Failures after which a person can say what runs.
 const TO_CHOOSE: [&str; 2] = ["detection_failed", "start_command_required"];
 /// So the detail of a build begins that has filled its disk.
@@ -491,7 +494,14 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
             if compose_file(&b.source).is_some() {
                 nodes.retain(builders::knows_compose);
             }
-            if let Some((node, limits)) = builders::room(c, &nodes) {
+            let memory = match b.short_of_bytes {
+                Some(had) => Memory::MoreThan(had),
+                None if repo::builds::ran_short(&mut *tx, b.project_id).await? => Memory::AllFree,
+                None => Memory::Usual,
+            };
+            let nobody_builds = nodes.iter().all(|node| node.running == 0);
+            let waits = b.queued_at.map(|at| now - at);
+            if let Some((node, limits)) = builders::room(c, &nodes, memory) {
                 let (node_id, location) = (node.id, builders::location(node));
                 let spec = spec(&mut tx, state, &b, node, &limits).await?;
                 let instance_id = Uuid::now_v7();
@@ -511,8 +521,15 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
                     .await?;
                 repo::builds::set_deployment_building(&mut *tx, deployment_id).await?;
                 bumped = repo::fleet::bump_generations(&mut tx, &[node_id], false).await?;
-            } else if b.queued_at.is_some_and(|at| now - at > WAIT_FOR_NODE)
-                && nodes.iter().all(|node| node.running == 0)
+            } else if let Some(had) = b.short_of_bytes
+                && waits > Some(FREE_IS_KNOWN)
+                && nobody_builds
+                && !repo::builds::one_ended_since(&mut *tx, now - FREE_IS_KNOWN).await?
+            {
+                let node = nodes.iter().find(|node| builders::gets_more(c, node, had));
+                fail(&mut tx, &b, OUT_OF_MEMORY, &builders::needed_more(c, node, had)).await?;
+            } else if waits > Some(WAIT_FOR_NODE)
+                && nobody_builds
                 && !repo::builds::one_ended_since(&mut *tx, now - WAIT_FOR_NODE).await?
             {
                 fail(&mut tx, &b, "insufficient_capacity", &builders::no_room(c, &nodes)).await?;
@@ -555,8 +572,8 @@ async fn step(state: &AppState, deployment_id: Uuid, environment_id: Uuid) -> Ap
     Ok(())
 }
 
-/// A build that has failed. `true`: something that it asked for is there now, and it begins once more. Else its
-/// deployment ends with what a person can do about it.
+/// A build that has failed. `true`: something that it asked for is there now, or there is more memory than it had, and
+/// it begins once more. Else its deployment ends with what a person can do about it.
 async fn failed(
     conn: &mut sqlx::PgConnection,
     state: &AppState,
@@ -585,10 +602,16 @@ async fn failed(
     let detail: String =
         report.get("failure_detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect();
     let message = FAILURES.iter().find(|f| **f == failure).copied().unwrap_or("build_failed");
-    let nodes = repo::builds::nodes(&mut *conn).await?;
+    let (c, nodes) = (&state.config.compute, repo::builds::nodes(&mut *conn).await?);
     let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
     let detail = match (b.memory_bytes, b.disk_bytes) {
-        (Some(had), _) if message == "build_out_of_memory" => builders::needed_more(&state.config.compute, node, had),
+        (Some(had), _) if message == OUT_OF_MEMORY => {
+            if b.short_of_bytes.is_none() && node.is_some_and(|node| builders::gets_more(c, node, had)) {
+                repo::builds::set_short_of(&mut *conn, b.deployment_id, had).await?;
+                return Ok(true);
+            }
+            builders::needed_more(c, node, had)
+        }
         (_, Some(had)) if detail.starts_with(NO_SPACE) => builders::needed_more_disk(node, had),
         _ => detail,
     };
