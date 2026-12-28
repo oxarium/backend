@@ -1,7 +1,7 @@
 //! What Oxarium makes of a compose file: the containers with their names, their order, their disks and
 //! their addresses, what a person is asked, and what stands in the way.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -195,6 +195,10 @@ pub struct Service {
     pub role: Role,
     pub image: Arc<str>,
     pub image_place: Place,
+    /// Its image is built. The name is the one with which the build reports it.
+    pub built: Option<String>,
+    /// How that is done. Services with the same one share the image.
+    pub build: Option<Build>,
     /// The port of its web page.
     pub port: Option<u16>,
     /// The names that lead to it inside of the app, its own first. The services of a project know what was added to
@@ -220,6 +224,19 @@ pub struct Service {
     pub(crate) inside: Inside,
 }
 
+/// An image that is built out of the repository. Its paths count from the top of that.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Build {
+    pub context: String,
+    pub dockerfile: String,
+    /// The Dockerfile itself, where the compose file has its text.
+    pub inline: Option<Arc<str>>,
+    pub target: Option<Arc<str>>,
+    pub args: Vec<(Arc<str>, Arc<str>)>,
+    /// Names whose values belong into `args`, and that are not known yet.
+    pub open: Vec<String>,
+}
+
 /// What a container is started with. The app's values are in it.
 pub struct Inside {
     /// What replaces the image's `ENTRYPOINT` and `CMD`.
@@ -237,6 +254,8 @@ pub struct Inside {
     pub tmpfs: Vec<Tmpfs>,
     pub mounts: Vec<Mount>,
     pub files: Vec<ServiceFile>,
+    /// Folders of the repository, which are only read.
+    pub folders: Vec<ServiceFolder>,
     /// None: its web port has to answer, and without one it is enough that it runs.
     pub health: Option<Health>,
 }
@@ -268,6 +287,12 @@ pub struct ServiceFile {
     pub path: String,
     pub content: Arc<str>,
     pub mode: u32,
+}
+
+pub struct ServiceFolder {
+    pub path: String,
+    /// Their paths count from the folder.
+    pub files: Vec<ServiceFile>,
 }
 
 /// Another service, or a database, that has to be there first.
@@ -551,10 +576,10 @@ impl<'f> Shape<'f> {
             notes: file.notes.clone(),
             errors: file.errors.clone(),
         };
-        for service in &file.services {
+        for service in file.services.iter().filter(|s| s.start != Start::Yes) {
             // Of a service that does not start only that is worth a word.
-            let started = service.start == Start::Yes;
-            shape.notes.extend(service.notes.iter().filter(|n| !started && n.code == Code::NotStarted).cloned());
+            let why = |n: &&Finding| matches!(n.code, Code::NotStarted | Code::Replaced | Code::NotNeeded);
+            shape.notes.extend(service.notes.iter().filter(why).cloned());
         }
         shape.postgres(given, all);
         shape.addresses(text, file, given);
@@ -587,7 +612,9 @@ impl<'f> Shape<'f> {
                 code: Code::NotManageable,
                 message,
             };
-            let Some(image) = service.image.as_ref().and_then(|(text, _)| postgres::image(text)) else {
+            // One that is built has more in it, whatever it is called.
+            let image = service.image.as_ref().filter(|_| service.build.is_none() && !service.is_built);
+            let Some(image) = image.and_then(|(text, _)| postgres::image(text)) else {
                 if provided {
                     let message = "The data of this service is in a Postgres that Oxarium provides, and this image is \
                                    something else. With another name the service begins without data";
@@ -699,6 +726,9 @@ impl<'f> Shape<'f> {
             let provided = self.provided(n);
             if !provided {
                 names.add(&service.uses);
+            }
+            for arg in service.build.iter().flat_map(|build| &build.args) {
+                names.add(&arg.uses);
             }
             for variable in &service.environment {
                 if !provided || postgres::ACCESS.contains(&&*variable.name) {
