@@ -579,3 +579,131 @@ fn which_page_is_the_app() {
     // Nobody opened anything: what the images say.
     assert_eq!(web("  api: { build: ./api }\n"), of("api:4000", ""));
 }
+
+/// A project whose documents have people migrate its database by hand.
+const BY_HAND: &str = "
+services:
+  db:
+    image: postgres:18
+    environment: [POSTGRES_PASSWORD=x]
+    volumes: ['db:/var/lib/postgresql']
+    healthcheck: { test: [CMD, pg_isready] }
+  search:
+    image: opensearchproject/opensearch
+    volumes: ['search:/data']
+  web:
+    build: .
+    command: gunicorn shop.wsgi
+    hostname: shop
+    ports: ['80:8000']
+    depends_on: [db]
+    volumes: ['media:/app/media', '/app/tmp']
+    environment: { DATABASE_URL: 'postgres://postgres:x@db/postgres' }
+    healthcheck: { test: [CMD, curl, 'http://localhost:8000'] }
+  worker:
+    build: .
+    command: celery -A shop worker
+    volumes: ['queue:/queue']
+    depends_on: [web]
+  mail: { image: axllent/mailpit, ports: ['8025:8025'] }
+volumes: { db: , search: , media: , queue: }
+";
+
+#[test]
+fn what_people_would_run_by_hand_runs_before_a_service_starts() {
+    let mut repository = repository(BY_HAND, &[]);
+    repository.builds = BTreeMap::from([("web".into(), from("web", &[8000])), ("worker".into(), from("web", &[8000]))]);
+    let without = plan(&Given { repository: Some(&repository), ..Given::default() });
+    repository.release = names(&[("nobody", "make migrate"), ("web", "python manage.py migrate --noinput")]);
+    let given = Given { repository: Some(&repository), ..Given::default() };
+    assert_eq!(wants(&repository).built.len(), 2, "nothing more is built for it");
+    let plan = plan(&given);
+    assert_eq!((said(&plan.errors), said(&plan.notes)), (vec![], said(&without.notes)));
+    let runs: Vec<_> = plan.release.iter().map(|one| (&*one.service, &*one.command)).collect();
+    assert_eq!(runs, [("web", "python manage.py migrate --noinput")]);
+    let all: Vec<&str> = plan.services.iter().map(|service| service.name.as_str()).collect();
+    assert_eq!(all, ["search", "web", "web-release", "worker", "mail"]);
+
+    // As its service, without all by which somebody could reach it.
+    let (web, job) = (service(&plan, "web"), service(&plan, "web-release"));
+    assert!(job.job && job.port.is_none() && job.inside.health.is_none() && !web.job);
+    let command: Vec<&str> = job.inside.command.iter().flatten().map(|word| &**word).collect();
+    assert_eq!((command, job.inside.args.is_none()), (vec!["python", "manage.py", "migrate", "--noinput"], true));
+    assert!(job.built.as_deref() == Some("web") && job.build == web.build);
+    assert_eq!(environment(&plan, "web-release"), environment(&plan, "web"));
+    assert_eq!(
+        (&*web.inside.hostname, &*job.inside.hostname, job.names.join(" ")),
+        ("shop", "web-release", "web-release".into())
+    );
+    // The disks are the same ones, also the one without a name.
+    let mounts = |of: &Service| of.inside.mounts.iter().map(|m| (m.volume, m.path.clone())).collect::<Vec<_>>();
+    assert_eq!((mounts(job).len(), mounts(job)), (2, mounts(web)));
+    let disks = |plan: &Plan| plan.volumes.iter().map(|v| (v.key.clone(), v.services.join(" "))).collect::<Vec<_>>();
+    assert_eq!(disks(&plan), disks(&without));
+
+    // The service waits for its end. It waits itself for what keeps data here, until that is well where the file says
+    // how to see it. The other one may not be there yet, so it has more than one try.
+    let waits = |of: &Service| of.waits_for.iter().map(|w| (w.service.clone(), w.until)).collect::<Vec<_>>();
+    assert_eq!(waits(web), [("db".to_owned(), Until::Started), ("web-release".to_owned(), Until::Completed)]);
+    assert_eq!(waits(job), [("db".to_owned(), Until::Healthy), ("search".to_owned(), Until::Started)]);
+    assert!(job.on_failure && job.wave < web.wave);
+    // So does all that runs the same image.
+    let worker = service(&plan, "worker");
+    assert_eq!(waits(worker), [("web".to_owned(), Until::Started), ("web-release".to_owned(), Until::Completed)]);
+}
+
+#[test]
+fn who_waits_for_what_runs_before_a_service_starts() {
+    const TEXT: &str = "
+x-app: &app { build: . }
+services:
+  db: { image: 'postgres:18', environment: [POSTGRES_PASSWORD=x], volumes: ['db:/var/lib/postgresql'] }
+  secrets: { <<: *app, command: make-keys, restart: 'no' }
+  bus: { <<: *app, command: bus, healthcheck: { test: [CMD, 'true'] } }
+  worker: { <<: *app, command: work, depends_on: [db, pages] }
+  pages: { image: nginx, depends_on: { secrets: { condition: service_completed_successfully } } }
+  web:
+    <<: *app
+    ports: ['80:80']
+    depends_on: { worker: { condition: service_started }, bus: { condition: service_healthy } }
+  beat: { <<: *app, command: beat }
+  other: { build: ./other }
+volumes: { db: }
+";
+    let mut repository = repository(TEXT, &[]);
+    let built = ["secrets", "bus", "worker", "web", "beat", "other"];
+    repository.builds = built.map(|name| (name.to_owned(), from("web", &[]))).into();
+    repository.release = names(&[("web", "migrate up")]);
+    let plan = plan(&Given { repository: Some(&repository), ..Given::default() });
+    assert_eq!(said(&plan.errors), Vec::<String>::new());
+    let waits = |name: &str| {
+        let mut all: Vec<_> = service(&plan, name).waits_for.iter().map(|one| one.service.as_str()).collect();
+        all.sort_unstable();
+        all.join(" ")
+    };
+    // Its workers wait for it, and what they wait for themselves is there before it.
+    assert_eq!(waits("web-release"), "bus db pages");
+    assert_eq!((waits("web"), waits("worker")), ("bus web-release worker".into(), "db pages web-release".into()));
+    // What has to be done or well before the service cannot wait for it, and what has nothing to do with it does not.
+    assert_eq!((waits("beat"), waits("secrets"), waits("bus")), ("web-release".into(), String::new(), String::new()));
+    assert_eq!((waits("pages"), waits("other")), ("secrets".into(), String::new()));
+}
+
+#[test]
+fn what_the_settings_say_runs_in_place_of_what_the_documents_do() {
+    let mut repository = repository(BY_HAND, &[]);
+    repository.builds = BTreeMap::from([("web".into(), from("web", &[8000])), ("worker".into(), from("web", &[8000]))]);
+    repository.release = names(&[("web", "python manage.py migrate")]);
+    let with = |text: &str| {
+        let settings = crate::Settings::read(text).unwrap_or_else(|_| panic!("{text}"));
+        let plan = plan(&Given { repository: Some(&repository), settings: Some(&settings), ..Given::default() });
+        let runs: Vec<_> = plan.release.iter().map(|one| format!("{}: {}", one.service, one.command)).collect();
+        (runs, said(&plan.errors))
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(with(r#"{ "memory": 900 }"#).0, ["web: python manage.py migrate"]);
+    assert_eq!(with(r#"{ "release": {} }"#), (none.clone(), none.clone()));
+    let text = r#"{ "release": { "worker": "a && b", "db": "x", "nobody": "y" } }"#;
+    let wrong = ["- settings.release.db invalid", "- settings.release.nobody invalid"];
+    assert_eq!(with(text), (vec!["worker: a && b".to_owned()], wrong.map(String::from).to_vec()));
+}
