@@ -6,7 +6,6 @@ use super::numbers::{
     ADDRESSES, ADDRESSES_LEFT, ADDRESSES_MAX, CEILING_PART, MEMORY_MB, MEMORY_USUAL_MB, MIB, WAITING_BYTES_MAX,
 };
 use crate::config::{Config, Sandbox};
-use crate::domain::Pool;
 use crate::fleet::{SANDBOX_SINCE, agent_knows};
 use crate::repo;
 use crate::repo::fleet::DISK_FULL;
@@ -61,10 +60,9 @@ impl CannotSandbox {
     }
 }
 
-/// What all sandboxes of a server with this much memory may have together, in bytes: a part of what its containers
-/// have, or what the operator says, up to all of it.
-fn ceiling(config: &Config, pool: Pool, memory_bytes: i64) -> i64 {
-    let containers = (memory_bytes - pool.reserve_bytes()).max(0);
+/// What all sandboxes of a server may have together, in bytes: a part of what its containers may hold, or what the
+/// operator says, up to all of it.
+fn ceiling(config: &Config, containers: i64) -> i64 {
     let said = config.compute.sandboxes_memory_mb;
     said.map_or(containers / CEILING_PART, |mb| (i64::from(mb) * MIB).min(containers))
 }
@@ -83,10 +81,9 @@ pub fn allowed(config: &Config) -> Result<(), CannotSandbox> {
 /// What a server is told that all of its sandboxes may have together, when it can have any.
 pub fn for_all(
     config: &Config,
-    pool: Pool,
     agent_version: Option<&str>,
     cannot: Option<&str>,
-    memory_bytes: i64,
+    containers_bytes: i64,
 ) -> Result<i64, CannotSandbox> {
     allowed(config)?;
     if !agent_knows(agent_version, SANDBOX_SINCE) {
@@ -95,13 +92,13 @@ pub fn for_all(
     if cannot.is_some() {
         return Err(CannotSandbox::NoConnectionLimit);
     }
-    let bytes = ceiling(config, pool, memory_bytes);
+    let bytes = ceiling(config, containers_bytes);
     if bytes < MEMORY_MB.start() * MIB { Err(CannotSandbox::TooSmall) } else { Ok(bytes) }
 }
 
 /// The same of a [`Server`].
 pub fn has(config: &Config, of: &Server) -> Result<i64, CannotSandbox> {
-    for_all(config, of.pool, of.agent_version.as_deref(), of.cannot_sandbox.as_deref(), of.memory_bytes)
+    for_all(config, of.agent_version.as_deref(), of.cannot_sandbox.as_deref(), of.placeable_memory_bytes)
 }
 
 /// Whether one of the servers has sandboxes, or why none does.
@@ -235,15 +232,14 @@ mod tests {
         Config::from_lookup(of).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// The one server of an installation, as its kernel shows its memory.
+    /// The one server of an installation, by what its containers may hold together.
     fn server(memory_mib: i64) -> Server {
         Server {
             id: Uuid::nil(),
-            pool: Pool::System,
             agent_version: Some("0.10.0".into()),
             cannot_sandbox: None,
             healthy: true,
-            memory_bytes: memory_mib * MIB,
+            placeable_memory_bytes: memory_mib * MIB,
             memory_free: Some(memory_mib * MIB / 2),
             disk_used: Some(10 << 30),
             disk_free: Some(30 << 30),
@@ -263,17 +259,17 @@ mod tests {
     fn a_server_says_why_it_has_none() {
         let config = told(&[]);
         let why = |of: Server| offer(&config, &[of]).err();
-        assert_eq!(why(server(1974)), None);
+        assert_eq!(why(server(1531)), None);
         let too_old = Some(CannotSandbox::AgentTooOld);
-        assert_eq!(why(Server { agent_version: Some("0.9.9".into()), ..server(1974) }), too_old);
-        assert_eq!(why(Server { agent_version: None, ..server(1974) }), too_old);
+        assert_eq!(why(Server { agent_version: Some("0.9.9".into()), ..server(1531) }), too_old);
+        assert_eq!(why(Server { agent_version: None, ..server(1531) }), too_old);
         let word = Some("no_connection_limit".to_owned());
-        assert_eq!(why(Server { cannot_sandbox: word, ..server(1974) }), Some(CannotSandbox::NoConnectionLimit));
-        assert_eq!(why(server(700)), Some(CannotSandbox::TooSmall));
+        assert_eq!(why(Server { cannot_sandbox: word, ..server(1531) }), Some(CannotSandbox::NoConnectionLimit));
+        assert_eq!(why(server(500)), Some(CannotSandbox::TooSmall));
         // One that has them is enough, and of the others the nearest to it says why.
-        assert_eq!(offer(&config, &[server(700), server(1974)]), Ok(()));
-        let old = Server { agent_version: None, ..server(1974) };
-        assert_eq!(offer(&config, &[server(700), old]), Err(CannotSandbox::AgentTooOld));
+        assert_eq!(offer(&config, &[server(500), server(1531)]), Ok(()));
+        let old = Server { agent_version: None, ..server(1531) };
+        assert_eq!(offer(&config, &[server(500), old]), Err(CannotSandbox::AgentTooOld));
         assert_eq!(offer(&config, &[]), Err(CannotSandbox::NoServer));
         for (var, value, why) in [
             ("SANDBOXES_MEMORY_MB", "0", CannotSandbox::SwitchedOff),
@@ -286,7 +282,7 @@ mod tests {
         }
     }
 
-    /// Servers with 1, 2, 4, 8 and 32 GB, as their kernels show them: what all sandboxes may have, and what one gets.
+    /// What agents say of servers with 1, 2, 4, 8 and 64 GB: what all sandboxes may have of it, and what one gets.
     #[test]
     fn a_quarter_of_what_containers_have() {
         let config = told(&[]);
@@ -294,23 +290,23 @@ mod tests {
             let of = server(memory);
             (has(&config, &of).unwrap_or(0) / MIB, sizes(&config, &[of]))
         };
-        assert_eq!(of(968), (178, (178, 128)));
-        assert_eq!(of(1974), (429, (429, 214)));
-        assert_eq!(of(3914), (914, (914, 457)));
-        assert_eq!(of(7941), (1921, (1921, 512)));
-        assert_eq!(of(64_000), (15_936, (8192, 512)));
+        assert_eq!(of(588), (147, (147, 128)));
+        assert_eq!(of(1531), (382, (382, 191)));
+        assert_eq!(of(3350), (837, (837, 418)));
+        assert_eq!(of(7124), (1781, (1781, 512)));
+        assert_eq!(of(62_976), (15_744, (8192, 512)));
         // What the operator says counts, up to all that containers have.
         let config = told(&[("SANDBOXES_MEMORY_MB", "1024")]);
         assert_eq!(
-            [968, 1974, 64_000].map(|memory| has(&config, &server(memory)).unwrap_or(0) / MIB),
-            [712, 1024, 1024]
+            [588, 1531, 62_976].map(|memory| has(&config, &server(memory)).unwrap_or(0) / MIB),
+            [588, 1024, 1024]
         );
     }
 
     #[test]
     fn room_for_one_more() {
         let config = told(&[]);
-        let of = server(7940);
+        let of = server(7684);
         let one = |of: &Server| room(&config, of, 512 * MIB, 1 << 30);
         assert_eq!(one(&of), Ok(1409 * MIB));
         assert_eq!(one(&Server { healthy: false, ..of.clone() }), Err(Full::Silent));
@@ -346,15 +342,15 @@ mod tests {
                 .map(|best| best.iter().map(|of| of.id.as_u128()).collect::<Vec<_>>())
         };
         let has_image = |n, memory| Server { has_image: true, ..named(n, server(memory)) };
-        let full = |n| Server { taken_bytes: 1500 * MIB, ..named(n, server(7940)) };
-        let servers = [named(1, server(3914)), named(2, server(15_900)), full(3), has_image(4, 7940)];
+        let full = |n| Server { taken_bytes: 1500 * MIB, ..named(n, server(7684)) };
+        let servers = [named(1, server(3350)), named(2, server(15_000)), full(3), has_image(4, 7684)];
         assert_eq!(of(&servers), Ok(vec![4, 2, 1]));
         // One that has none at all is not the reason when another one is only full now.
-        assert_eq!(of(&[Server { agent_version: None, ..server(7940) }, full(3)]), Err(Full::Ceiling));
-        assert_eq!(of(&[Server { healthy: false, ..server(7940) }, full(3)]), Err(Full::Silent));
+        assert_eq!(of(&[Server { agent_version: None, ..server(7684) }, full(3)]), Err(Full::Ceiling));
+        assert_eq!(of(&[Server { healthy: false, ..server(7684) }, full(3)]), Err(Full::Silent));
         assert_eq!(of(&[]), Err(Full::Silent));
 
-        let free_in = |next_free_s| Server { next_free_s, ..server(7940) };
+        let free_in = |next_free_s| Server { next_free_s, ..server(7684) };
         let again_in = |of: &[Server]| again_in(Full::Ceiling, of);
         assert_eq!(again_in(&[free_in(Some(840)), free_in(None), free_in(Some(25))]), 25);
         assert_eq!([again_in(&[free_in(Some(-3))]), again_in(&[free_in(Some(86_400))])], [1, 3600]);
