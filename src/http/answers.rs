@@ -45,21 +45,32 @@ const STEP: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub struct InPieces;
 
-/// Whether an answer that has `own` bytes may take `more`, for somebody whose answers have `mine`, while `used` of
-/// [`BYTES_MAX`] is in use. A first answer needs nothing but room, and with nobody else's beside it, it may be longer
-/// than all of it: a database's schema is one answer, however large it is. More of them go up to [`PERSON_MAX`], and
-/// only into three quarters of the room: a few who do not take theirs leave the rest for the first ones of everybody
-/// else, and those leave [`FOR_SHORT`].
-fn may_take(used: usize, mine: usize, own: usize, more: usize) -> bool {
-    let first = mine == own;
-    let room = if mine + more <= STEP {
-        BYTES_MAX
-    } else if first {
-        BYTES_MAX - FOR_SHORT
-    } else {
-        BYTES_MAX / 4 * 3
-    };
-    used == own || (used + more <= room && (first || mine + more <= PERSON_MAX))
+/// How much there is for the answers of one listener.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    all: usize,
+    /// For one person.
+    person: usize,
+    for_short: usize,
+}
+
+impl Room {
+    /// Whether an answer that has `own` bytes may take `more`, for somebody whose answers have `mine`, while `used` of
+    /// it is in use. A first answer needs nothing but room, and with nobody else's beside it, it may be longer than all
+    /// of it: a database's schema is one answer, however large it is. More of them go up to what one person may have,
+    /// and only into three quarters of the room: a few who do not take theirs leave the rest for the first ones of
+    /// everybody else, and those leave what is for short ones.
+    fn may_take(&self, used: usize, mine: usize, own: usize, more: usize) -> bool {
+        let first = mine == own;
+        let room = if mine + more <= STEP {
+            self.all
+        } else if first {
+            self.all - self.for_short
+        } else {
+            self.all / 4 * 3
+        };
+        used == own || (used + more <= room && (first || mine + more <= self.person))
+    }
 }
 
 /// What one person has of it.
@@ -108,10 +119,10 @@ struct Waiting {
 
 impl Counts {
     /// Whether there is room for `more` of what has `own` bytes of it.
-    fn has_room(&self, person: Option<Uuid>, body: bool, own: usize, more: usize) -> bool {
+    fn has(&self, room: Room, person: Option<Uuid>, body: bool, own: usize, more: usize) -> bool {
         let mine = self.people.get(&person).map_or(0, |mine| mine.beside(own, body));
-        let leaves = !body || self.bytes + more <= BYTES_MAX - FOR_SHORT;
-        leaves && may_take(self.bytes, mine, own, more)
+        let leaves = !body || self.bytes + more <= room.all - room.for_short;
+        leaves && room.may_take(self.bytes, mine, own, more)
     }
 
     fn add(&mut self, person: Option<Uuid>, body: bool, bytes: usize) {
@@ -121,9 +132,17 @@ impl Counts {
 }
 
 /// The large answers under way on one listener.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Answers {
+    room: Room,
     counts: Arc<Mutex<Counts>>,
+}
+
+impl Default for Answers {
+    /// The console's.
+    fn default() -> Self {
+        Self { room: Room { all: BYTES_MAX, person: PERSON_MAX, for_short: FOR_SHORT }, counts: Arc::default() }
+    }
 }
 
 #[derive(Debug)]
@@ -210,7 +229,7 @@ impl Place {
         let mut counts = answers.counts();
         let own = held.load(Ordering::Relaxed);
         let more = bytes.saturating_sub(own);
-        if !anyway && !counts.has_room(*person, *body, own, more) {
+        if !anyway && !counts.has(answers.room, *person, *body, own, more) {
             return false;
         }
         counts.add(*person, *body, more);
@@ -337,6 +356,12 @@ pub fn no_room() -> AppError {
 }
 
 impl Answers {
+    /// For another listener, whose answers have `all` together. Everybody has the same part of it as at the console.
+    pub fn of(all: usize) -> Self {
+        let room = Room { all, person: all / (BYTES_MAX / PERSON_MAX), for_short: all / (BYTES_MAX / FOR_SHORT) };
+        Self { room, counts: Arc::default() }
+    }
+
     fn counts(&self) -> MutexGuard<'_, Counts> {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -379,7 +404,7 @@ impl Answers {
         let mut next = Vec::new();
         let mut at = 0;
         while let Some(&Waiting { person, bytes, .. }) = counts.waiting.get(at) {
-            if !counts.has_room(person, true, 0, bytes) {
+            if !counts.has(self.room, person, true, 0, bytes) {
                 at += 1;
                 continue;
             }
@@ -463,6 +488,20 @@ mod tests {
         assert_eq!(fill(&answers, person(5)).len(), 3);
         drop((short, more));
         assert!(answers.held() == 0 && answers.counts().people.is_empty());
+    }
+
+    #[test]
+    fn another_listener_has_the_same_shares_of_its_own_room() {
+        let answers = Answers::of(12 * MIB);
+        let mine = fill(&answers, person(1));
+        assert_eq!((mine.len(), answers.held()), (1, 4 * MIB));
+        // Their own second one is over their part, somebody else's first one is not.
+        assert!(answers.take(person(1), STEP, false).is_none());
+        let other = answers.take(person(2), 7 * MIB, false);
+        assert!(other.is_some() && answers.take(person(3), STEP + 1, false).is_none());
+        // The last twelfth is for short ones, and none of a body.
+        assert!(answers.take_body(Uuid::nil(), 1).is_none());
+        assert!(answers.take(person(3), STEP, false).is_some());
     }
 
     #[test]
