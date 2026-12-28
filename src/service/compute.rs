@@ -109,7 +109,11 @@ pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) 
     access.require_in_project(Action::ComputeRead, project.id)?;
     ensure_enabled(state)?;
     let rows = repo::compute::services_of_project(&state.db, project.id).await?;
-    let choice = repo::compute::newest_choice(&state.db, project.id).await?;
+    let choice = match repo::apps::compose_file_of(&state.db, project.id).await? {
+        // Something else runs in their place.
+        Some(_) => None,
+        None => repo::compute::newest_choice(&state.db, project.id).await?,
+    };
     let found = choice.map(|choice| choice::not_running(choice, &rows)).unwrap_or_default();
     Ok(ServiceList { data: rows.into_iter().map(service_view).collect(), found })
 }
