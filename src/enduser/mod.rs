@@ -12,6 +12,7 @@
 //! - [`api`]: the runtime API (`/v1/me`, the server API of project
 //!   backends); [`users`] is its SQL, shared with the control plane, and
 //!   [`attributes`] checks attribute writes.
+//! - [`sandboxes`]: the way in for a project's own code to its sandboxes.
 //! - [`account`]: the user's own page (`/account`); [`device`] names
 //!   browsers and addresses on it.
 //! - [`notices`]: the mails about changes; [`not_me`] is the button in them.
@@ -48,6 +49,7 @@ pub mod provider;
 pub mod providers;
 pub mod relay;
 pub mod runtime;
+pub mod sandboxes;
 pub mod schema;
 pub mod schema_wait;
 pub mod session;

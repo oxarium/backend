@@ -63,8 +63,7 @@ pub fn tell(state: &AppState, api: &ApiHost, credential: &str, ip: IpAddr) {
         return;
     }
     let (project, workspace_id) = (api.project.project_id, api.project.tenant.workspace_id);
-    let day = time::OffsetDateTime::now_utc().unix_timestamp() / 86_400;
-    if TOLD.lock().is_ok_and(|told| told.get(&workspace_id) == Some(&day)) {
+    if TOLD.lock().is_ok_and(|told| told.get(&workspace_id) == Some(&today())) {
         return;
     }
     let Ok(permit) = CHECKING.clone().try_acquire_owned() else { return };
@@ -84,15 +83,31 @@ pub fn tell(state: &AppState, api: &ApiHost, credential: &str, ip: IpAddr) {
         if owner.project_id != project || owner.workspace_id != workspace_id {
             return;
         }
-        let first = TOLD.lock().is_ok_and(|mut told| {
-            told.retain(|_, d| *d == day);
-            told.insert(workspace_id, day) != Some(day)
-        });
-        if !first {
-            return;
+        if first_today(workspace_id) {
+            tell_admins(&state, &owner).await;
         }
-        tell_admins(&state, &owner).await;
     });
+}
+
+/// The same where it is known already whose key it is, and that it was sent to its own address.
+pub fn tell_of(state: &AppState, owner: Arc<SecretKeyOwner>) {
+    if first_today(owner.workspace_id) {
+        let state = state.clone();
+        tokio::spawn(async move { tell_admins(&state, &owner).await });
+    }
+}
+
+fn today() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp() / 86_400
+}
+
+/// Notes that a workspace's admins are told today, unless they were already.
+fn first_today(workspace_id: Uuid) -> bool {
+    let day = today();
+    TOLD.lock().is_ok_and(|mut told| {
+        told.retain(|_, d| *d == day);
+        told.insert(workspace_id, day) != Some(day)
+    })
 }
 
 async fn tell_admins(state: &AppState, owner: &SecretKeyOwner) {

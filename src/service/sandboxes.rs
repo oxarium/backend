@@ -325,7 +325,7 @@ pub(super) struct Whose<'a> {
 }
 
 /// Whether the project has sandboxes for people, or for its own code, now.
-pub(super) fn allowed(rules: Option<Rules>, app: bool) -> AppResult<()> {
+pub(crate) fn allowed(rules: Option<Rules>, app: bool) -> AppResult<()> {
     let rules = rules.ok_or_else(AppError::not_found)?;
     let why = match rules.sandboxes.as_str() {
         _ if rules.suspended => return Err(super::admin_console::project_suspended()),
