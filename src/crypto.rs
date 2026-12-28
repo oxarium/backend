@@ -268,6 +268,14 @@ pub enum Aad<'a> {
     AppSource {
         source_id: Uuid,
     },
+    /// What somebody has said about the compose file in a project's repository (JSON object).
+    ProjectCompose {
+        project_id: Uuid,
+    },
+    /// A compose file as a build has found it, with what lies beside it (JSON object).
+    FoundCompose {
+        deployment_id: Uuid,
+    },
     /// The containers of an app with every value filled in (JSON object).
     DeploymentContainers {
         deployment_id: Uuid,
@@ -442,6 +450,14 @@ impl Aad<'_> {
             Self::AppSource { source_id } => {
                 out.extend_from_slice(b"app-source/v1/");
                 out.extend_from_slice(source_id.as_bytes());
+            }
+            Self::ProjectCompose { project_id } => {
+                out.extend_from_slice(b"project-compose/v1/");
+                out.extend_from_slice(project_id.as_bytes());
+            }
+            Self::FoundCompose { deployment_id } => {
+                out.extend_from_slice(b"found-compose/v1/");
+                out.extend_from_slice(deployment_id.as_bytes());
             }
             Self::DeploymentContainers { deployment_id } => {
                 out.extend_from_slice(b"deployment-containers/v1/");

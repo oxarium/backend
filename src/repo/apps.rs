@@ -64,6 +64,109 @@ pub async fn apps_of(db: impl PgExecutor<'_>, project_ids: &[Uuid]) -> Result<Ve
         .await
 }
 
+// ------------------------------------------------------------------ compose files in repositories
+
+/// The compose file of its repository that a project runs.
+#[derive(FromRow)]
+pub struct ProjectCompose {
+    /// Its path from the top of the repository.
+    pub file: String,
+    pub key_id: String,
+    /// What somebody has said about it ([`crate::apps::repository::Chosen`]).
+    pub sealed: Vec<u8>,
+}
+
+pub async fn project_compose(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<ProjectCompose>, sqlx::Error> {
+    sqlx::query_as("SELECT file, key_id, sealed FROM project_compose WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn compose_file_of(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT file FROM project_compose WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn put_project_compose(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    file: &str,
+    sealed: &Sealed,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO project_compose (project_id, file, key_id, sealed) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (project_id) DO UPDATE \
+         SET file = EXCLUDED.file, key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed, updated_at = now()",
+    )
+    .bind(project_id)
+    .bind(file)
+    .bind(&sealed.key_id)
+    .bind(&sealed.blob)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// `false`: the project had none.
+pub async fn delete_project_compose(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query("DELETE FROM project_compose WHERE project_id = $1").bind(project_id).execute(db).await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The project gets another repository, and nothing of the file has run yet: it is no choice for that one.
+pub async fn drop_unused_compose(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM project_compose c WHERE c.project_id = $1 \
+         AND NOT EXISTS (SELECT 1 FROM project_apps a WHERE a.project_id = c.project_id)",
+    )
+    .bind(project_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// What the build of a deployment that failed has found, in place of what an earlier one of its environment had.
+pub async fn put_found(
+    db: impl PgExecutor<'_>,
+    environment_id: Uuid,
+    deployment_id: Uuid,
+    sealed: &Sealed,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO found_compose (environment_id, deployment_id, key_id, sealed) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (environment_id) DO UPDATE \
+         SET deployment_id = EXCLUDED.deployment_id, key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed, \
+             created_at = now()",
+    )
+    .bind(environment_id)
+    .bind(deployment_id)
+    .bind(&sealed.key_id)
+    .bind(&sealed.blob)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+pub async fn found(db: impl PgExecutor<'_>, deployment_id: Uuid) -> Result<Option<Sealed>, sqlx::Error> {
+    let row: Option<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT key_id, sealed FROM found_compose WHERE deployment_id = $1")
+            .bind(deployment_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(|(key_id, blob)| Sealed { key_id, blob }))
+}
+
+pub async fn forget_found(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM found_compose WHERE environment_id = $1")
+        .bind(environment_id)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 // ------------------------------------------------------------------ sources
 
 pub struct NewSource<'a> {
