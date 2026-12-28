@@ -662,7 +662,7 @@ pub(super) async fn compute_access(
     Ok((env, access))
 }
 
-async fn access_in(state: &AppState, caller: &Caller, env: &EnvRow) -> AppResult<Access> {
+pub(super) async fn access_in(state: &AppState, caller: &Caller, env: &EnvRow) -> AppResult<Access> {
     let access = workspace_access(&state.db, &caller.principal, env.workspace_id).await?;
     access.ensure_project_visible(env.shown_project())?;
     Ok(access.within(env.project_id))
