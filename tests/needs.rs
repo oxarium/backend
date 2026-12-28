@@ -9,11 +9,12 @@ mod common;
 use std::time::Duration;
 
 use common::agent::SimAgent;
+use common::s3::tar_zst;
 use common::server::{DATABASES, Server};
 use common::{Auth, Resp};
 use http::StatusCode;
 use oxarium_backend::compute::builds;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 /// A project whose code comes from a repository, on a server that builds it.
@@ -165,6 +166,72 @@ impl Shop {
         let all = r.body["data"].as_array().unwrap().iter().flat_map(of);
         all.map(|name| name["key"].as_str().unwrap().to_owned()).collect()
     }
+}
+
+/// The versions of a project whose code has an `oxarium.toml`.
+impl Shop {
+    /// The server brings the file that the build of a deployment has found.
+    async fn brings(&self, deployment: Uuid, file: &str) {
+        let left = tar_zst(&[("oxarium.toml", file.as_bytes())]);
+        self.server.node.bring(&format!("/agent/v1/builds/{deployment}/artifacts"), left).await.assert(204, "");
+    }
+
+    /// Somebody deploys version `n` with this file, or with none, and its build makes these services. Answers with the
+    /// deployment, and with what the builder was told: `[name, if_listed, root, start]` of each service.
+    async fn version(&self, auth: &Auth, environment: Uuid, n: u8, file: &str, services: &[&str]) -> (Uuid, Value) {
+        let (id, build) = self.begins(auth, environment, json!({})).await;
+        if !file.is_empty() {
+            self.brings(id, file).await;
+        }
+        let made = |name: &&str| {
+            json!({
+                "name": name, "state": "succeeded", "builder": "node", "runtime": "container",
+                "digest": digest_of(n), "image_bytes": 81_234_567, "duration_ms": 84_211, "needs": {},
+            })
+        };
+        let services: Vec<Value> = services.iter().map(made).collect();
+        self.ends(&build, json!({ "phase": "done", "failure": null, "services": services })).await;
+        let told = |s: &Value| json!([s["name"], s["if_listed"], s["root"], s["start"]]);
+        (id, build["spec"]["services"].as_array().unwrap().iter().map(told).collect())
+    }
+
+    /// The services of the project: `[root, start, what a file has set]` of each one.
+    async fn definitions(&self) -> Value {
+        let r = self.server.app.get(&format!("/v1/projects/{}/services", self.project), self.owner()).await;
+        r.assert(StatusCode::OK, "");
+        let of = |s: &Value| {
+            let said = json!([s["root"], s["config"]["start"], s["config_keys_from_file"]]);
+            (s["name"].as_str().unwrap().to_owned(), said)
+        };
+        r.body["data"].as_array().unwrap().iter().map(of).collect::<Map<_, _>>().into()
+    }
+
+    /// How the containers of a deployment start, by the name of the service. `null`: as their image says.
+    async fn starts(&self, deployment: Uuid) -> Value {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let instances = r.body["instances"].as_array().unwrap().iter();
+        let its = instances.filter(|i| i["spec"]["service"]["deployment_id"] == json!(deployment));
+        let of = |i: &Value| {
+            let spec = &i["spec"];
+            (spec["env"]["OXARIUM_SERVICE"].as_str().unwrap().to_owned(), spec["command"][2].clone())
+        };
+        its.map(of).collect::<Map<_, _>>().into()
+    }
+
+    /// Which version of each service runs in an environment.
+    async fn versions(&self, environment: Uuid) -> Value {
+        let of = |s: &Value| {
+            let image = s["image"].as_str().unwrap();
+            let n = (0..=u8::MAX).find(|n| image.ends_with(&digest_of(*n)));
+            (s["service_name"].as_str().unwrap().to_owned(), json!(n))
+        };
+        self.server.services(environment).await.iter().map(of).collect::<Map<_, _>>().into()
+    }
+}
+
+fn digest_of(version: u8) -> String {
+    format!("sha256:{}", format!("{version:02x}").repeat(32))
 }
 
 /// What a build leaves whose `web` needs `needs`.
@@ -379,6 +446,82 @@ async fn only_a_project_without_services_gets_one_from_its_build() {
     let d = shop.server.finish(id).await;
     assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("config_invalid")), "{d}");
     assert_eq!(shop.names_of_services().await, json!(["api"]));
+}
+
+/// What an `oxarium.toml` says is for the version that it comes with. The project follows what is live in production.
+#[tokio::test]
+async fn a_file_speaks_for_its_own_version() {
+    const WEB: &str = "[services.web]\nkind = \"web\"\n";
+    let more =
+        "root = \"shop\"\nstart = \"node next.js\"\n[services.jobs]\nkind = \"worker\"\nstart = \"node jobs.js\"\n";
+    let both = format!("{WEB}{more}");
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let staging = app.create_environment(owner, shop.project, "staging").await;
+
+    // Nobody has named a service, so the first build makes one.
+    let (id, told) = shop.version(owner, production, 1, "", &["web"]).await;
+    shop.ready(id).await;
+    let bare = json!([".", null, []]);
+    assert_eq!((told, shop.definitions().await), (json!([]), json!({ "web": bare })));
+
+    // A branch has a file. Its own containers start as it says.
+    let (id, told) = shop.version(owner, staging, 2, &both, &["web", "jobs"]).await;
+    shop.ready(id).await;
+    assert_eq!(told, json!([["web", false, ".", null]]));
+    assert_eq!(shop.starts(id).await, json!({ "jobs": "node jobs.js", "web": "node next.js" }));
+    let jobs = json!([".", "node jobs.js", ["start"]]);
+    let with_jobs = json!({ "jobs": jobs, "web": bare });
+    assert_eq!(shop.definitions().await, with_jobs);
+
+    // Production is built and started as before.
+    let (id, told) = shop.version(owner, production, 3, "", &["web"]).await;
+    shop.ready(id).await;
+    assert_eq!(told, json!([["jobs", true, ".", null], ["web", false, ".", null]]));
+    assert_eq!(shop.starts(id).await, json!({ "web": null }));
+    assert_eq!(shop.definitions().await, with_jobs);
+
+    // The branch is merged. Its file is production's once it is live there, so not before somebody's yes.
+    let (_, token) = app.create_token(owner, shop.server.owner.workspace_id, &["deployments:write"], None).await;
+    let (id, _) = shop.version(&token, production, 4, &both, &["web", "jobs"]).await;
+    let d = shop.server.finish(id).await;
+    assert_eq!((&d["status"], shop.definitions().await), (&json!("awaiting_approval"), with_jobs));
+    let approve = format!("/v1/approvals/{}/approve", d["approval_id"].as_str().unwrap());
+    app.post_empty(&approve, owner).await.assert(StatusCode::OK, "");
+    shop.ready(id).await;
+    let web = json!(["shop", "node next.js", ["root", "start"]]);
+    assert_eq!(shop.definitions().await, json!({ "jobs": jobs, "web": web }));
+
+    // The next one names only one of them. The other one is not built any more, and what runs of it stays.
+    let (id, told) = shop.version(owner, production, 5, WEB, &["web"]).await;
+    shop.ready(id).await;
+    assert_eq!(told, json!([["jobs", true, ".", null], ["web", true, null, null]]));
+    assert_eq!(shop.versions(production).await, json!({ "jobs": 4, "web": 5 }));
+    let none = json!({ "jobs": bare, "web": bare });
+    assert_eq!(shop.definitions().await, none);
+
+    // Back to the one before: it starts as its own file says, and the definitions stay.
+    let back = app.post_empty(&format!("/v1/environments/{production}/rollback"), owner).await;
+    back.assert(StatusCode::CREATED, "");
+    shop.ready(back.id_at("/id")).await;
+    assert_eq!(shop.starts(back.id_at("/id")).await["web"], "node next.js");
+    assert_eq!(shop.definitions().await, none);
+
+    // A branch changes nothing about what production has, until its version is promoted.
+    let third = format!("{WEB}start = \"node third.js\"\n");
+    let (id, _) = shop.version(owner, staging, 6, &third, &["web"]).await;
+    shop.ready(id).await;
+    assert_eq!(shop.definitions().await, none);
+    let promoted = app.post_empty(&format!("/v1/deployments/{id}/promote"), owner).await;
+    promoted.assert(StatusCode::CREATED, "");
+    shop.ready(promoted.id_at("/id")).await;
+    assert_eq!(shop.definitions().await["web"], json!([".", "node third.js", ["start"]]));
+
+    // A version without a file has nothing of it.
+    let (id, _) = shop.version(owner, production, 7, "", &["web"]).await;
+    shop.ready(id).await;
+    assert_eq!(shop.starts(id).await, json!({ "web": null }));
+    assert_eq!(shop.definitions().await, none);
 }
 
 #[tokio::test]

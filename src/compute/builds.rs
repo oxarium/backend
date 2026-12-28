@@ -28,7 +28,7 @@ use crate::compute::needs::{self, Wants};
 use crate::compute::{config, hostnames, logs};
 use crate::crypto::{Aad, sha256};
 use crate::db::s3::S3Client;
-use crate::domain::EnvironmentKind;
+use crate::domain::{EnvironmentKind, ServiceMaker};
 use crate::error::{AppError, AppResult};
 use crate::fleet::model::DesiredInstance;
 use crate::git::push::{clipped, is_sha};
@@ -205,13 +205,26 @@ async fn spec(
     let registry = c.registry_host.as_deref().unwrap_or_default();
     let project = repo::projects::get(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
     let prefix = format!("{registry}/{}", project.project_ref);
-    let services: Vec<Value> = repo::compute::services_of_project(&mut *conn, b.project_id)
-        .await?
+    let services = repo::compute::services_of_project(&mut *conn, b.project_id).await?;
+    let in_production = if services.iter().any(|s| s.made_by == ServiceMaker::Build) {
+        repo::compute::services_in_production(&mut *conn, b.project_id).await?
+    } else {
+        Vec::new()
+    };
+    let services: Vec<Value> = services
         .iter()
         .map(|s| {
-            let key = |name: &str| s.config.get(name).cloned().unwrap_or(Value::Null);
+            // Its own `oxarium.toml` is in its source. What another version's has said is not for this one.
+            let is_from_file = |name: &str| s.config_keys_from_file.iter().any(|key| key == name);
+            let key = |name: &str| s.config.get(name).filter(|_| !is_from_file(name)).cloned().unwrap_or(Value::Null);
+            let if_listed = match s.made_by {
+                ServiceMaker::Person => false,
+                ServiceMaker::File => true,
+                ServiceMaker::Build => !in_production.contains(&s.id),
+            };
             json!({
-                "name": s.name, "root": s.root, "builder": s.config.get("builder").cloned().unwrap_or(json!("auto")),
+                "name": s.name, "if_listed": if_listed, "root": (!is_from_file("root")).then_some(&s.root),
+                "builder": key("builder").as_str().unwrap_or("auto"),
                 "dockerfile": key("dockerfile"), "build": key("build"), "start": key("start"),
                 "output": key("output"), "port": key("port"), "disks": key("disks"),
                 "repository": format!("{prefix}/{}", s.name),
