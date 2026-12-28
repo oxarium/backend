@@ -8,6 +8,8 @@ mod common;
 #[path = "common/sandboxes.rs"]
 mod sandboxes;
 
+use std::time::{Duration, Instant};
+
 use common::agent::new_key;
 use common::http_router::Routes;
 use common::server::address_of;
@@ -206,6 +208,35 @@ async fn the_routers_lead_to_a_port_as_long_as_its_sandbox_runs() {
     s.end(owner(&s), &id).await.assert(StatusCode::NO_CONTENT, "");
     let Routes(after) = s.server.router.snapshot().await;
     assert!(after.get("sandboxes").is_none(), "{after}");
+}
+
+#[tokio::test]
+async fn an_address_is_good_as_soon_as_it_is_given() {
+    let s = site().await;
+    let id = s.running(owner(&s), s.prod, small()).await["id"].clone();
+    let router = &s.server.router;
+    let has = router.snapshot().await.generation();
+    router.routes(has, 0).await.assert(204, "");
+
+    let (app, who) = (s.server.app.clone(), owner(&s).clone());
+    let path = format!("/v1/sandboxes/{}/ports", id.as_str().unwrap());
+    let opening = tokio::spawn(async move { app.post(&path, &who, json!({ "port": 80 })).await });
+    let asked = router.routes(has, 10).await;
+    asked.assert(200, "");
+    let next = Routes(asked.body);
+    assert_eq!(next.0["sandboxes"][0]["port"], 80);
+    // It has that one when it asks for what comes after it, and not before.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!opening.is_finished());
+    router.routes(next.generation(), 0).await.assert(204, "");
+    let answer = tokio::time::timeout(Duration::from_secs(1), opening).await.expect("an answer at once").unwrap();
+    answer.assert(StatusCode::OK, "");
+
+    // One that says nothing holds nobody up for long.
+    let begun = Instant::now();
+    address(&s, &id, json!({ "port": 81 })).await;
+    let took = begun.elapsed();
+    assert!((1_900..5_000).contains(&took.as_millis()), "{took:?}");
 }
 
 #[tokio::test]
