@@ -383,8 +383,9 @@ async fn load_certificate(
     Ok(())
 }
 
-/// Boot: the router workload, the operator certificate, and a look at
-/// every environment (anything owed from before a restart).
+/// Boot: the router workload, the operator certificate, a look at every
+/// environment (anything owed from before a restart), and what the servers'
+/// sandboxes may have.
 pub async fn startup(state: &AppState) -> Result<(), String> {
     if !state.config.compute.enabled() {
         return Ok(());
@@ -396,6 +397,9 @@ pub async fn startup(state: &AppState) -> Result<(), String> {
         load_auth_certificate(state).await?;
     }
     resync(state).await;
+    if let Err(err) = crate::sandboxes::startup(state).await {
+        tracing::warn!(error = ?err, "telling the servers what their sandboxes may have failed");
+    }
     Ok(())
 }
 

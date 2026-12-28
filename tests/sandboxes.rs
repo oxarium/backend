@@ -19,6 +19,10 @@ use common::web::{Answer, FakeWeb};
 use common::{Auth, Resp};
 use http::StatusCode;
 use oxarium_backend::compute;
+use oxarium_backend::config::Config;
+use oxarium_backend::password::PasswordService;
+use oxarium_backend::service::instance_settings;
+use oxarium_backend::state::AppState;
 use sandboxes::{SECRET, Site};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -865,6 +869,57 @@ async fn a_server_that_has_none_says_why() {
         let desired = s.server.node.desired(0, 0).await;
         assert!(desired.body["sandboxes"].is_null(), "{}", desired.text);
     }
+}
+
+/// The console starts anew, as it does by itself after a change of its settings, and its server comes back to it.
+/// Answers with what the server is told.
+async fn starts_anew(s: &mut Site) -> Value {
+    let app = &mut s.server.app;
+    let env = app.state.config.settings_env.clone();
+    let mut config = Config::from_lookup(|name| env.get(name).cloned()).unwrap();
+    config.settings_env = env;
+    let config = instance_settings::apply(config, &app.db).await;
+    let passwords = PasswordService::with_params(4, 64, 1, 1).await.unwrap();
+    app.state = AppState::new(config, app.db.clone(), passwords).await.unwrap();
+    app.router = oxarium_backend::http::router(app.state.clone());
+    compute::startup(&app.state).await.unwrap();
+    s.server.node.addr = app.start_fleet().await.addr;
+    s.server.node.desired(0, 0).await.body
+}
+
+#[tokio::test]
+async fn the_operator_says_what_all_of_them_may_have() {
+    const SETTING: &str = "/v1/instance/settings/sandboxes";
+    let mut s = Site::start().await;
+    let owner = s.server.owner.auth.clone();
+    let id = s.running(&owner, s.staging, json!({})).await["id"].clone();
+    let before = s.server.node.desired(0, 0).await.body;
+
+    // Hardly more than what the one there has: that goes on, and the next one has to wait for its end.
+    s.server.app.put(SETTING, &owner, json!({ "memory_mb": 600 })).await.assert(StatusCode::OK, "");
+    let now = starts_anew(&mut s).await;
+    assert_eq!(now["sandboxes"], json!({ "memory_bytes": 600_i64 << 20 }), "{now}");
+    assert!(now["generation"].as_i64() > before["generation"].as_i64(), "or its server would not ask");
+    compute::maintenance(&s.server.app.state).await;
+    assert_eq!(s.ended_as(&id).await, "not");
+    s.create(&owner, s.staging, json!({ "memory_mb": 128 })).await.assert(StatusCode::CONFLICT, "no_room");
+    let r = s.create(&owner, s.staging, json!({ "memory_mb": 601 })).await;
+    assert_eq!(wrong(&r), ("memory_mb".to_owned(), "does_not_fit".to_owned()));
+
+    // None at all: that ends as well.
+    s.server.app.put(SETTING, &owner, json!({ "memory_mb": 0 })).await.assert(StatusCode::OK, "");
+    assert_eq!(starts_anew(&mut s).await["sandboxes"], Value::Null);
+    compute::maintenance(&s.server.app.state).await;
+    assert_eq!(s.ended_as(&id).await, "switched_off");
+    assert_eq!(s.has(&id).await.unwrap()["desired_state"], "stopped");
+    let r = s.create(&owner, s.staging, json!({})).await;
+    r.assert(StatusCode::NOT_IMPLEMENTED, "not_supported");
+    assert!(r.body["detail"].as_str().unwrap().contains("switched off on this server"), "{}", r.text);
+
+    // Taken back, all is as it was.
+    s.server.app.delete(SETTING, &owner).await.assert(StatusCode::NO_CONTENT, "");
+    assert_eq!(starts_anew(&mut s).await["sandboxes"], before["sandboxes"]);
+    s.made(&owner, s.staging, json!({})).await;
 }
 
 #[tokio::test]
