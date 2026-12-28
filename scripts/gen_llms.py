@@ -83,8 +83,8 @@ RUNS = """\
 - **Services of one environment** reach each other at `http://<service>.internal`, without a port.
 
 `oxarium.toml` in the root of the repository is optional: without it there is one service, `web`, and
-the build is found out as below. These are its keys; an unknown one fails the deployment
-(`config_invalid`):
+the build is found out as below. What it says counts for the version that it comes with. These are its
+keys; an unknown one fails the deployment (`config_invalid`):
 
 ```toml
 {config}
@@ -93,6 +93,19 @@ the build is found out as below. These are its keys; an unknown one fails the de
 What is built when nothing names a `builder`, the first line that fits:
 
 {detection}
+
+A repository may hold several apps, or say in a compose file how its services belong together. Nothing has
+to be written into it: the deployment ends with `detection_failed` or `start_command_required`, and its
+`choice` lists what can run. Ask the user where it is not clear, then deploy once more:
+
+- **some of the apps**, each as a service of its own: `oxa deploy --app web --app docs`, or `deploy_create`
+  with `apps`;
+- **everything in the compose file**, whose images the server builds: `oxa deploy --compose
+  docker-compose.yml`, or `deploy_create` with `compose_file`. `apps_check` with the failed `deployment` says
+  before that what the file creates and which values it asks for. The project keeps the file: every later
+  push builds and runs it as it is then.
+
+In production, what you choose becomes the project's with a person's yes. Say it with each deployment until then.
 
 Of a project that it builds the server reads the code, its example of a `.env` and its framework, and sees to
 what nobody has to be asked for. Neither do it by hand nor ask the user for it:
