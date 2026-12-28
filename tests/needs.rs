@@ -183,6 +183,19 @@ impl Shop {
         if !file.is_empty() {
             self.brings(id, file).await;
         }
+        self.makes(&build, n, services).await;
+        (id, told(&build))
+    }
+
+    /// The same with apps that somebody picks for it, and without a file.
+    async fn picks(&self, auth: &Auth, environment: Uuid, n: u8, apps: &[&str], services: &[&str]) -> (Uuid, Value) {
+        let (id, build) = self.begins(auth, environment, json!({ "apps": apps })).await;
+        self.makes(&build, n, services).await;
+        (id, told(&build))
+    }
+
+    /// A build is done, and has made version `n` of these services.
+    async fn makes(&self, build: &Value, n: u8, services: &[&str]) {
         let made = |name: &&str| {
             json!({
                 "name": name, "state": "succeeded", "builder": "node", "runtime": "container",
@@ -190,9 +203,7 @@ impl Shop {
             })
         };
         let services: Vec<Value> = services.iter().map(made).collect();
-        self.ends(&build, json!({ "phase": "done", "failure": null, "services": services })).await;
-        let told = |s: &Value| json!([s["name"], s["if_listed"], s["root"], s["start"]]);
-        (id, build["spec"]["services"].as_array().unwrap().iter().map(told).collect())
+        self.ends(build, json!({ "phase": "done", "failure": null, "services": services })).await;
     }
 
     /// The services of the project: `[root, start, what a file has set]` of each one.
@@ -228,6 +239,12 @@ impl Shop {
         };
         self.server.services(environment).await.iter().map(of).collect::<Map<_, _>>().into()
     }
+}
+
+/// What the builder was told of the services: `[name, if_listed, root, start]` of each one.
+fn told(build: &Value) -> Value {
+    let of = |s: &Value| json!([s["name"], s["if_listed"], s["root"], s["start"]]);
+    build["spec"]["services"].as_array().unwrap().iter().map(of).collect()
 }
 
 fn digest_of(version: u8) -> String {
@@ -535,6 +552,121 @@ async fn a_service_that_is_there_becomes_one_of_the_apps() {
     let r = app.get(&services, owner).await;
     let ports: Vec<&Value> = r.body["data"].as_array().unwrap().iter().map(|s| &s["config"]["port"]).collect();
     assert_eq!(ports[1], &json!(4000), "what somebody has set stays: {}", r.text);
+}
+
+/// One folder can hold several programs. The service that runs one of them stays with it when another follows.
+#[tokio::test]
+async fn programs_of_one_folder_follow_one_another() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let services = format!("/v1/projects/{}/services", shop.project);
+    app.post(&services, owner, json!({ "name": "web", "kind": "web" })).await.assert(StatusCode::CREATED, "");
+    let command = |name: &str| format!("go build -o server ./cmd/{name}");
+    let program =
+        |name: &str| json!({ "name": name, "kind": "web", "root": ".", "builder": "go", "build": command(name) });
+    let (_, build) = shop.begins(owner, production, json!({})).await;
+    shop.ends(&build, several(&[program("api"), program("hooks")])).await;
+    let (_, build) = shop.begins(owner, production, json!({ "apps": ["api"] })).await;
+    shop.ends(&build, built(json!({}))).await;
+    let found = &app.get(&services, owner).await.body["found"];
+    assert_eq!((found[0]["name"].as_str(), found[1].as_object()), (Some("hooks"), None), "{found}");
+    shop.begins(owner, production, json!({ "apps": ["hooks"] })).await;
+    let builds: Vec<_> = set_up(&shop).await.into_iter().map(|(name, _, _, build)| (name, build)).collect();
+    let expected = [("hooks", "hooks"), ("web", "api")];
+    assert_eq!(builds, expected.map(|(name, program)| (name.to_owned(), Some(command(program)))));
+}
+
+/// A branch may have other apps than production. What somebody picks for its environment counts there, also for its next
+/// versions, and for the project once such a version is live in production.
+#[tokio::test]
+async fn another_environment_has_apps_of_its_own() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let staging = app.create_environment(owner, shop.project, "staging").await;
+    let (id, _) = shop.version(owner, production, 1, "", &["web"]).await;
+    shop.ready(id).await;
+    let (_, build) = shop.begins(owner, staging, json!({})).await;
+    shop.ends(&build, several(&[found("admin", "Vite"), found("docs", "Astro"), found("web", "Next.js")])).await;
+    let services = app.get(&format!("/v1/projects/{}/services", shop.project), owner).await;
+    assert_eq!(services.body["found"], json!([]), "production has one app");
+
+    let (id, said) = shop.picks(owner, staging, 2, &["docs", "web"], &["docs", "web"]).await;
+    shop.ready(id).await;
+    let (docs, web) = (json!(["docs", false, "apps/docs", null]), json!(["web", false, "apps/web", null]));
+    assert_eq!(said, json!([docs, web]));
+    let one = json!({ "docs": ["apps/docs", null, []], "web": [".", null, []] });
+    assert_eq!(shop.definitions().await, one);
+
+    let (id, said) = shop.version(owner, production, 3, "", &["web"]).await;
+    shop.ready(id).await;
+    assert_eq!(said, json!([["docs", true, "apps/docs", null], ["web", false, ".", null]]));
+
+    let (id, said) = shop.version(owner, staging, 4, "", &["docs", "web"]).await;
+    shop.ready(id).await;
+    assert_eq!(said, json!([docs, web]));
+    let (id, said) = shop.picks(owner, staging, 5, &["admin"], &["admin", "docs", "web"]).await;
+    shop.ready(id).await;
+    let all = json!([["admin", false, "apps/admin", null], docs, web]);
+    assert_eq!(said, all);
+    assert_eq!(shop.definitions().await["web"], one["web"]);
+
+    // The branch has moved them, so its next version is looked at like a new one.
+    let (_, build) = shop.begins(owner, staging, json!({})).await;
+    let detail = "service docs: root \"apps/docs\" is not a directory of the repository";
+    let gone = json!({ "phase": "detecting", "failure": "config_invalid", "failure_detail": detail, "services": [] });
+    shop.ends(&build, gone.clone()).await;
+    let (_, build) = shop.begins(owner, staging, json!({})).await;
+    let bare =
+        json!([["admin", true, "apps/admin", null], ["docs", true, "apps/docs", null], ["web", false, ".", null]]);
+    assert_eq!(told(&build), bare);
+    let moved = |name: &str| json!({ "name": name, "kind": "web", "root": format!("sites/{name}"), "builder": "node" });
+    shop.ends(&build, several(&[moved("docs"), moved("web")])).await;
+    let (_, said) = shop.picks(owner, staging, 6, &["docs", "web"], &["docs", "web"]).await;
+    let there = |name: &str| json!([name, false, format!("sites/{name}"), null]);
+    assert_eq!(said, json!([["admin", true, "apps/admin", null], there("docs"), there("web")]));
+
+    let promoted = app.post_empty(&format!("/v1/deployments/{id}/promote"), owner).await;
+    promoted.assert(StatusCode::CREATED, "");
+    shop.ready(promoted.id_at("/id")).await;
+    assert_eq!(shop.definitions().await["web"], json!(["apps/web", null, []]));
+    assert_eq!(shop.version(owner, production, 7, "", &["admin", "docs", "web"]).await.1, all);
+}
+
+/// What an API token picks for production counts for its own deployment, until a person has said yes and it is live.
+#[tokio::test]
+async fn an_agent_picks_apps_and_a_person_says_yes() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let (_, token) = app.create_token(owner, shop.server.owner.workspace_id, &["deployments:write"], None).await;
+    let all = several(&[found("docs", "Astro"), found("web", "Next.js")]);
+    let (_, build) = shop.begins(&token, production, json!({})).await;
+    shop.ends(&build, all.clone()).await;
+    let picked = json!([["docs", false, "apps/docs", null], ["web", false, "apps/web", null]]);
+    let (id, said) = shop.picks(&token, production, 1, &["web", "docs"], &["docs", "web"]).await;
+    let d = shop.server.finish(id).await;
+    assert_eq!((said, &d["status"]), (picked.clone(), &json!("awaiting_approval")), "{d}");
+    let seen = app.get(&format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap()), owner).await.text;
+    assert!(seen.contains(": from now on with web from apps/web and docs from apps/docs; "), "{seen}");
+
+    // Until then nothing of it is built for anybody else, and a person can still pick them.
+    let left = async || {
+        let services = app.get(&format!("/v1/projects/{}/services", shop.project), owner).await;
+        services.body["found"].as_array().unwrap().len()
+    };
+    assert_eq!(left().await, 2);
+    let (_, build) = shop.begins(owner, production, json!({})).await;
+    let unless = json!([["docs", true, "apps/docs", null], ["web", true, "apps/web", null]]);
+    assert_eq!(told(&build), unless);
+    shop.ends(&build, all).await;
+
+    let (id, said) = shop.picks(&token, production, 2, &["web", "docs"], &["docs", "web"]).await;
+    assert_eq!(said, picked);
+    let d = shop.server.finish(id).await;
+    let approve = format!("/v1/approvals/{}/approve", d["approval_id"].as_str().unwrap());
+    app.post_empty(&approve, owner).await.assert(StatusCode::OK, "");
+    shop.ready(id).await;
+    assert_eq!(left().await, 0);
+    assert_eq!(shop.version(owner, production, 3, "", &["docs", "web"]).await.1, picked);
 }
 
 /// An app that was found in a folder stays there when the repository gets another one.

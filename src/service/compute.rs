@@ -114,7 +114,15 @@ pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) 
         Some(_) => None,
         None => repo::compute::newest_choice(&state.db, project.id).await?,
     };
-    let found = choice.map(|choice| choice::not_running(choice, &rows)).unwrap_or_default();
+    let found = match choice {
+        Some(choice) => {
+            // One that only a preview has, or that waits for a yes, can still follow in production.
+            let there = repo::compute::services_in_production(&state.db, project.id).await?;
+            let its = rows.iter().filter(|row| row.made_by != ServiceMaker::File || there.contains(&row.id));
+            choice::not_running(choice, &its.cloned().collect::<Vec<_>>())
+        }
+        None => Vec::new(),
+    };
     Ok(ServiceList { data: rows.into_iter().map(service_view).collect(), found })
 }
 

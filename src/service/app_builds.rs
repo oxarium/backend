@@ -155,7 +155,7 @@ pub async fn settle(
                 format!("This project runs `{}`. Other apps of its repository need another project.", row.file);
             return Err(conflict(detail));
         }
-        repo::apps::delete_project_compose(&mut *conn, env.project_id).await?;
+        // It goes when the project keeps them ([`crate::compute::choice::keep`]).
         return Ok(None);
     }
     let before = match row {

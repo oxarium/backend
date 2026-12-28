@@ -9,6 +9,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::compute::choice::PickedApp;
 use crate::compute::model::{AwaitedImages, DeploymentChoice, DeploymentNeeds};
 use crate::compute::needs::Wants;
 use crate::crypto::Sealed;
@@ -266,9 +267,9 @@ pub async fn lock_service(conn: &mut PgConnection, id: Uuid) -> Result<Option<Se
         .await
 }
 
-/// Whatever has made it: the project's `oxarium.toml` names it now.
-pub async fn take_into_file(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE services SET made_by = 'file' WHERE id = $1").bind(id).execute(db).await?;
+/// Whoever has made it: from now on it is there because of `maker`.
+pub async fn set_maker(db: impl PgExecutor<'_>, id: Uuid, maker: ServiceMaker) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE services SET made_by = $2 WHERE id = $1").bind(id).bind(maker.as_str()).execute(db).await?;
     Ok(())
 }
 
@@ -1339,15 +1340,66 @@ pub async fn set_choice(db: impl PgExecutor<'_>, id: Uuid, choice: &DeploymentCh
     Ok(())
 }
 
-/// The choice of the project's newest deployment that has one.
+/// The choice of the newest deployment in production that has one.
 pub async fn newest_choice(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Option<DeploymentChoice>, sqlx::Error> {
     let choice: Option<Json<DeploymentChoice>> = sqlx::query_scalar(
-        "SELECT choice FROM deployments WHERE project_id = $1 AND choice IS NOT NULL ORDER BY id DESC LIMIT 1",
+        "SELECT d.choice FROM deployments d JOIN environments e ON e.id = d.environment_id \
+         WHERE d.project_id = $1 AND d.choice IS NOT NULL AND e.kind = 'production' ORDER BY d.id DESC LIMIT 1",
     )
     .bind(project_id)
     .fetch_optional(db)
     .await?;
     Ok(choice.map(|choice| choice.0))
+}
+
+/// The choice of an environment's newest deployment that has one, else of the project's.
+pub async fn choice_for(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+    environment_id: Uuid,
+) -> Result<Option<DeploymentChoice>, sqlx::Error> {
+    let choice: Option<Json<DeploymentChoice>> = sqlx::query_scalar(
+        "SELECT choice FROM deployments WHERE project_id = $1 AND choice IS NOT NULL \
+         ORDER BY environment_id = $2 DESC, id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(environment_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(choice.map(|choice| choice.0))
+}
+
+/// The apps that somebody has picked for one deployment alone.
+pub async fn set_picked(db: impl PgExecutor<'_>, id: Uuid, picked: &[PickedApp]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET picked = $2 WHERE id = $1").bind(id).bind(Json(picked)).execute(db).await?;
+    Ok(())
+}
+
+/// Those of a deployment, or of the one that it comes from.
+pub async fn picked_for(db: impl PgExecutor<'_>, id: Uuid) -> Result<Vec<PickedApp>, sqlx::Error> {
+    let picked: Option<Json<Vec<PickedApp>>> = sqlx::query_scalar(
+        "WITH RECURSIVE it AS ( \
+             SELECT source_deployment_id, picked FROM deployments WHERE id = $1 \
+             UNION ALL \
+             SELECT d.source_deployment_id, d.picked FROM it JOIN deployments d ON d.id = it.source_deployment_id \
+         ) \
+         SELECT picked FROM it WHERE picked IS NOT NULL LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(picked.map(|picked| picked.0).unwrap_or_default())
+}
+
+/// Those of an environment's newest deployment that has some.
+pub async fn picked_in(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<PickedApp>, sqlx::Error> {
+    let picked: Option<Json<Vec<PickedApp>>> = sqlx::query_scalar(
+        "SELECT picked FROM deployments WHERE environment_id = $1 AND picked IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )
+    .bind(environment_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(picked.map(|picked| picked.0).unwrap_or_default())
 }
 
 /// What has come of what its project needs ([`DeploymentRow::needs`]).
