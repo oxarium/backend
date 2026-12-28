@@ -45,6 +45,9 @@ pub const VAR_PUBLISHABLE_KEY: &str = "OXARIUM_PUBLISHABLE_KEY";
 pub const VAR_SIGN_IN_URL: &str = "OXARIUM_SIGN_IN_URL";
 /// Those that 0.1.0-rc.4 brought.
 const NEW_ADDRESSES: [&str; 3] = [VAR_API_URL, VAR_PUBLISHABLE_KEY, VAR_SIGN_IN_URL];
+/// An environment with one of these has addresses: the first since it has sign-in, the second also when only its own
+/// code calls this server.
+const ADDRESSED: [&str; 2] = [VAR_ISSUER, VAR_API_URL];
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct Methods {
@@ -600,19 +603,20 @@ fn addresses(config: &Config, env: &Addressed) -> Vec<(&'static str, String)> {
     all.into_iter().filter_map(|(key, value)| Some((key, value?))).collect()
 }
 
-/// Writes the environment's addresses: all of them when sign-in is new there, else those of its
-/// variables that say another one. What is right stays untouched, because every variable that is
-/// written shows the environment's apps as behind; so one that an earlier release did not know is
-/// left to [`add_new_addresses`]. Returns what was written.
+/// Writes those of the environment's addresses that say another one than they should, and with
+/// `sign_in` all of them where sign-in is new. What is right stays untouched, because every variable
+/// that is written shows the environment's apps as behind; so one that an earlier release did not
+/// know is left to [`add_new_addresses`]. Returns what was written.
 async fn put_addresses(
     conn: &mut PgConnection,
     config: &Config,
     keyring: &Keyring,
     env: &Addressed,
+    sign_in: bool,
 ) -> AppResult<Vec<(&'static str, String)>> {
     let environment_id = env.environment_id;
     let has = repo::compute::sealed_managed_variables(&mut *conn, environment_id).await?;
-    let new_here = !has.iter().any(|(key, ..)| key == VAR_ISSUER);
+    let new_here = sign_in && !has.iter().any(|(key, ..)| key == VAR_ISSUER);
     let mut written = Vec::new();
     for (key, value) in addresses(config, env) {
         let right = match has.iter().find(|(name, ..)| name == key) {
@@ -636,13 +640,48 @@ async fn provision_environment(
     state: &AppState,
     env: &Addressed,
 ) -> AppResult<Vec<&'static str>> {
-    let addresses = put_addresses(conn, &state.config, &state.keyring, env).await?;
+    let addresses = put_addresses(conn, &state.config, &state.keyring, env, true).await?;
     let mut written: Vec<_> = addresses.into_iter().map(|(key, _)| key).collect();
-    if !repo::enduser::has_secret_key(&mut *conn, env.environment_id).await? {
-        issue_secret_key(conn, state, env.workspace_id, env.project_id, env.environment_id).await?;
-        written.push(VAR_SECRET_KEY);
-    }
+    written.extend(give_secret_key(conn, state, env).await?);
     Ok(written)
+}
+
+/// A secret key for an environment that has none.
+async fn give_secret_key(
+    conn: &mut PgConnection,
+    state: &AppState,
+    env: &Addressed,
+) -> AppResult<Option<&'static str>> {
+    if repo::enduser::has_secret_key(&mut *conn, env.environment_id).await? {
+        return Ok(None);
+    }
+    issue_secret_key(conn, state, env.workspace_id, env.project_id, env.environment_id).await?;
+    Ok(Some(VAR_SECRET_KEY))
+}
+
+/// What a project's own code calls this server with, in a workspace without sign-in too (sandboxes.md "From an app"):
+/// the environment's address and its secret key, where they are missing. Everything else comes with sign-in. Returns
+/// the names of those that were written.
+async fn provision_calls(conn: &mut PgConnection, state: &AppState, env: &Addressed) -> AppResult<Vec<&'static str>> {
+    let mut written = Vec::new();
+    let has = repo::compute::sealed_managed_variables(&mut *conn, env.environment_id).await?;
+    let url = enduser::environment_url(&state.config, &env.api_label, env.preview.as_deref());
+    if let Some(url) = url.filter(|_| !has.iter().any(|(key, ..)| key == VAR_API_URL)) {
+        write_managed(conn, &state.keyring, env.environment_id, VAR_API_URL, &url).await?;
+        written.push(VAR_API_URL);
+    }
+    written.extend(give_secret_key(conn, state, env).await?);
+    Ok(written)
+}
+
+/// The project's own code may make sandboxes from now on: every environment of it gets what that takes. The caller
+/// has the project locked, so that none is made meanwhile.
+pub async fn on_sandboxes_for_apps(conn: &mut PgConnection, state: &AppState, project_id: Uuid) -> AppResult<()> {
+    for env in repo::enduser::addressed_of(&mut *conn, project_id).await? {
+        let written = provision_calls(&mut *conn, state, &env).await?;
+        count_if_told(&mut *conn, &state.keyring, project_id, env.environment_id, &written).await?;
+    }
+    Ok(())
 }
 
 /// What the apps do when the server's names change ([`rename_issuers`]).
@@ -664,9 +703,9 @@ pub async fn rename_issuers(
     running: Running,
 ) -> AppResult<usize> {
     let mut renamed = 0;
-    for env in repo::enduser::addressed_with(&mut *conn, VAR_ISSUER, None).await? {
+    for env in repo::enduser::addressed_with(&mut *conn, &ADDRESSED, None).await? {
         let environment_id = env.environment_id;
-        let written = put_addresses(&mut *conn, config, keyring, &env).await?;
+        let written = put_addresses(&mut *conn, config, keyring, &env, false).await?;
         if written.is_empty() {
             continue;
         }
@@ -704,8 +743,8 @@ pub async fn take_api_label(state: &AppState, project_id: Uuid, label: &str) -> 
     if !repo::projects::take_api_label(&mut tx, project_id, label).await? {
         return Ok(false);
     }
-    for env in repo::enduser::addressed_with(&mut *tx, VAR_ISSUER, Some(project_id)).await? {
-        put_addresses(&mut tx, &state.config, &state.keyring, &env).await?;
+    for env in repo::enduser::addressed_with(&mut *tx, &ADDRESSED, Some(project_id)).await? {
+        put_addresses(&mut tx, &state.config, &state.keyring, &env, false).await?;
     }
     repo::compute::bump_http_routes(&mut tx).await?;
     tx.commit().await?;
@@ -1005,14 +1044,19 @@ pub async fn on_environment_created(
     conn: &mut PgConnection,
     state: &AppState,
     workspace_id: Uuid,
-    _project_id: Uuid,
+    project_id: Uuid,
     environment_id: Uuid,
 ) -> AppResult<()> {
-    if !state.config.auth_enabled() || !repo::enduser::is_enabled(&mut *conn, workspace_id).await? {
+    let signs_in = state.config.auth_enabled() && repo::enduser::is_enabled(&mut *conn, workspace_id).await?;
+    if !signs_in && !repo::sandboxes::for_apps(&mut *conn, project_id).await? {
         return Ok(());
     }
     for env in repo::enduser::addressed(&mut *conn, workspace_id, Some(environment_id)).await? {
-        provision_environment(&mut *conn, state, &env).await?;
+        if signs_in {
+            provision_environment(&mut *conn, state, &env).await?;
+        } else {
+            provision_calls(&mut *conn, state, &env).await?;
+        }
     }
     Ok(())
 }
@@ -1437,12 +1481,15 @@ pub struct RotatedSecretKey {
 pub async fn rotate_secret_key(state: &AppState, caller: &Caller, environment_id: Uuid) -> AppResult<RotatedSecretKey> {
     let (env, access) = environment_access(state, caller, environment_id).await?;
     access.require_in_project(Action::AuthSecretKeyRotate, env.project_id)?;
-    ensure_ready(state)?;
     let audit = AuditCtx::from_caller(caller);
     let mut tx = state.db.begin().await?;
     repo::projects::lock(&mut tx, env.project_id).await?.ok_or_else(AppError::not_found)?;
-    if !repo::enduser::is_enabled(&mut *tx, env.workspace_id).await? {
-        return Err(AppError::auth_disabled());
+    // The key of a project whose own code makes sandboxes is one without sign-in as well.
+    if !repo::sandboxes::for_apps(&mut *tx, env.project_id).await? {
+        ensure_ready(state)?;
+        if !repo::enduser::is_enabled(&mut *tx, env.workspace_id).await? {
+            return Err(AppError::auth_disabled());
+        }
     }
     let until = OffsetDateTime::now_utc() + SECRET_KEY_OVERLAP;
     let previous_valid_until = repo::enduser::expire_secret_key(&mut tx, env.id, until).await?;
