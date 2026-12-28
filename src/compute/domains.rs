@@ -50,6 +50,8 @@ pub trait Resolver: Send + Sync {
 }
 
 pub struct Challenge {
+    /// The name that the CA asks for it at.
+    pub hostname: String,
     pub token: String,
     pub key_authorization: String,
 }
@@ -76,6 +78,10 @@ pub trait Issuer: Send + Sync {
     /// One step of getting a certificate for `hostname`; called again until
     /// it answers `Ready`, `Failed` or `Limited`.
     fn issue<'a>(&'a self, state: &'a AppState, hostname: &'a str) -> BoxFut<'a, Issued>;
+    /// The same for one certificate that names all of these. Its order goes by the first of them.
+    fn issue_for_all<'a>(&'a self, _state: &'a AppState, _names: &'a [String]) -> BoxFut<'a, Issued> {
+        Box::pin(async { Issued::Later })
+    }
     /// Best effort.
     fn revoke<'a>(&'a self, state: &'a AppState, chain_pem: &'a str) -> BoxFut<'a, ()>;
 }

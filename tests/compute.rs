@@ -4019,6 +4019,7 @@ impl oxarium_backend::compute::domains::Issuer for FakeIssuer {
                     return Issued::Pending(Vec::new());
                 }
                 return Issued::Pending(vec![Challenge {
+                    hostname: hostname.to_owned(),
                     token: format!("tok-{hostname}-{n}"),
                     key_authorization: format!("tok-{hostname}-{n}.thumbprint"),
                 }]);
