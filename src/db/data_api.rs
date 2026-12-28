@@ -99,6 +99,15 @@ const BY_COLUMN: &str = "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute at, pg_ca
 const SEEN: &str = "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) x \
      WHERE x.grantee = (SELECT r.oid FROM r WHERE r.rolname = 'service_role'))";
 
+/// Whether the changes of the relation `c` are told with realtime on (docs/data-api.md section 10). The agent makes the
+/// publication; where it is older than that, there is none.
+const PUBLISHED: &str = "EXISTS (SELECT 1 FROM pg_catalog.pg_publication p \
+     WHERE p.pubname = 'supabase_realtime' \
+       AND (p.puballtables \
+         OR EXISTS (SELECT 1 FROM pg_catalog.pg_publication_rel x WHERE x.prpubid = p.oid AND x.prrelid = c.oid) \
+         OR EXISTS (SELECT 1 FROM pg_catalog.pg_publication_namespace x \
+                     WHERE x.pnpubid = p.oid AND x.pnnspid = c.relnamespace)))";
+
 /// For the advisor: the column that the policy `p` of the relation `c` compares with something, when it is the only one of
 /// its own table that the policy reads and no index begins with it; else null. Postgres writes such a comparison as
 /// `(name = …)`, and puts the table's name before the column only inside a subquery.
@@ -196,6 +205,7 @@ pub fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> Stri
                               WHERE ro.option_name = 'security_invoker' AND ro.option_value::pg_catalog.bool) \
                          THEN 'not_security_invoker' END AS condition, \
                   {anon_rel} AS anon, {auth_rel} AS authenticated, {BY_COLUMN} AS by_column, {SEEN} AS seen, \
+                  CASE WHEN c.relkind IN ('r', 'p') THEN {PUBLISHED} END AS realtime, \
                   coalesce((SELECT pg_catalog.json_agg(pg_catalog.json_build_object( \
                      'name', p.polname, {policy_private}\
                      'command', CASE p.polcmd WHEN 'r' THEN 'select' WHEN 'a' THEN 'insert' WHEN 'w' THEN 'update' \
@@ -230,7 +240,7 @@ pub fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> Stri
                   CASE WHEN rel.serving THEN rel.held ELSE rel.condition IS NULL END AS is_open, \
                   CASE WHEN rel.condition IS NOT NULL THEN rel.condition \
                        WHEN rel.serving AND NOT rel.held THEN 'revoked' END AS reason, \
-                  CASE WHEN rel.relkind IN ('r', 'p') THEN rel.relrowsecurity END AS rls, \
+                  CASE WHEN rel.relkind IN ('r', 'p') THEN rel.relrowsecurity END AS rls, rel.realtime, \
                   rel.permits, rel.policies, rel.relispartition AS partition, false AS definer, rel.rows, {tells} AS tells, \
                   CASE WHEN rel.fresh THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.anon END AS anon, \
                   CASE WHEN rel.fresh THEN ARRAY['delete', 'insert', 'select', 'update'] ELSE rel.authenticated END AS authenticated \
@@ -240,13 +250,13 @@ pub fn objects_sql(schemas: &[String], served: &[String], advisor: bool) -> Stri
                   (fn.anon <> '{{}}' OR fn.authenticated <> '{{}}') AND (fn.serving OR NOT fn.path_open), \
                   CASE WHEN fn.path_open THEN 'search_path_not_fixed' \
                        WHEN fn.anon = '{{}}' AND fn.authenticated = '{{}}' THEN 'not_switched_on' END, \
-                  NULL, true, '[]'::json, false, fn.prosecdef, NULL, NULL, fn.anon, fn.authenticated \
+                  NULL, NULL, true, '[]'::json, false, fn.prosecdef, NULL, NULL, fn.anon, fn.authenticated \
              FROM fn \
          ) \
          SELECT pg_catalog.json_build_object( \
                   'schema', o.schema, 'name', o.name, 'kind', o.kind, 'signature', o.signature, \
                   'state', CASE WHEN NOT o.is_open THEN 'closed' WHEN o.rls AND NOT o.permits THEN 'no_policy' ELSE 'open' END, \
-                  'reason', o.reason, 'rls', o.rls, 'policies', o.policies, {private}\
+                  'reason', o.reason, 'rls', o.rls, 'realtime', o.realtime, 'policies', o.policies, {private}\
                   'anon', CASE WHEN o.is_open THEN o.anon ELSE '{{}}' END, \
                   'authenticated', CASE WHEN o.is_open THEN o.authenticated ELSE '{{}}' END)::text \
            FROM o ORDER BY o.schema, o.name, o.signature NULLS FIRST LIMIT {limit}",

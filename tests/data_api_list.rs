@@ -271,6 +271,31 @@ async fn the_list_before_the_switch_is_what_the_agent_opens() {
     db.drop().await;
 }
 
+/// Two tables of which one is published, and what has no changes of its own.
+const PUBLISHED: &str = "
+CREATE TABLE messages (id int PRIMARY KEY); CREATE TABLE quiet (id int PRIMARY KEY);
+CREATE TABLE parts (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE VIEW seen WITH (security_invoker = true) AS SELECT * FROM messages;
+CREATE FUNCTION one() RETURNS int LANGUAGE sql RETURN 1;";
+
+#[tokio::test]
+async fn the_list_says_whose_changes_are_told() {
+    let mut db = Database::start(PUBLISHED).await;
+    let mut told = async |sql: &str| -> Value {
+        run(&mut db.conn, sql).await;
+        let list = db.list(&["public"], &["public"], false).await;
+        list.iter().map(|o| (o["name"].as_str().unwrap().to_owned(), o["realtime"].clone())).collect()
+    };
+    let none = json!({ "messages": false, "quiet": false, "parts": false, "seen": null, "one": null });
+    assert_eq!(told("CREATE PUBLICATION other FOR TABLE quiet").await, none, "nobody has made the one that counts");
+    let two = told("CREATE PUBLICATION supabase_realtime FOR TABLE messages, parts").await;
+    assert_eq!(two, json!({ "messages": true, "quiet": false, "parts": true, "seen": null, "one": null }));
+    assert_eq!(told("ALTER PUBLICATION supabase_realtime DROP TABLE messages, parts").await, none);
+    let all = told("ALTER PUBLICATION supabase_realtime ADD TABLES IN SCHEMA public").await;
+    assert_eq!(all, json!({ "messages": true, "quiet": true, "parts": true, "seen": null, "one": null }));
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn a_policy_that_looks_at_every_row_is_named_until_it_has_its_index() {
     let mut db = Database::start(POLICIES).await;
