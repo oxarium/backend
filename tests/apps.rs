@@ -612,6 +612,51 @@ async fn what_people_do_by_hand_runs_before_a_service_starts() {
     }
 }
 
+/// Nobody can say when a store without a check is there: it is tried again, but not for ever.
+#[tokio::test]
+async fn what_people_do_by_hand_may_come_too_early() {
+    let server = Server::start().await;
+    let file = server.file(
+        "
+services:
+  web: { image: 'REGISTRY/acme/web:1', ports: ['8080:3000'], depends_on: [store] }
+  store: { image: 'REGISTRY/acme/store:8', volumes: ['data:/data'] }
+volumes: { data: }
+",
+    );
+    let why = "exited with code 3 (5 failures in 10 minutes)";
+    let crashes = json!({ "state": "failed", "healthy": null, "message": format!("crash_loop: {why}") });
+    let says = |how: Value| server.goes.lock().unwrap().insert("web-release", how);
+    says(crashes);
+    let (project, _, deployment) = server.install(new_by_hand(&file)).await;
+    for _ in 0..8 {
+        server.settle().await;
+        server.run().await;
+    }
+    server.settle().await;
+    assert_eq!(server.deployment(deployment).await["status"], "releasing");
+    let asked = server.asked().await;
+    assert_eq!(
+        (asked.names(), &asked.spec("web-release")["restart"]),
+        (vec!["store", "web-release"], &json!("on_failure"))
+    );
+    for later in [
+        "UPDATE deployment_services SET phase_since = phase_since - interval '241 seconds' WHERE phase = 'starting'",
+        "UPDATE compute_attention SET due_at = now()",
+    ] {
+        sqlx::query(later).execute(&server.app.owner_db).await.unwrap();
+    }
+    server.settle().await;
+    let d = server.deployment(deployment).await;
+    assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("release_command_failed")), "{d}");
+    assert_eq!(d["status_detail"], format!("service `web`: the release command {why}"));
+
+    says(json!({ "state": "stopped", "healthy": null, "app": { "exit_code": 0 } }));
+    let (d, _) = on_its_way(&server, server.update(project, by_hand(&file)).await).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    assert_eq!(server.rest().await.names(), ["store", "web"]);
+}
+
 /// Its tables are in a file, and both versions would write to that.
 #[tokio::test]
 async fn what_people_do_by_hand_waits_until_nobody_else_writes_to_its_tables() {
