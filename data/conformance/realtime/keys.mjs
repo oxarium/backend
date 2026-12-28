@@ -34,10 +34,17 @@ const tokens = {
 const save = (name, value) => writeFileSync(`${dir}/${name}`, JSON.stringify(value));
 save('jwks.json', { keys: [{ kid: 'k1', kty: 'EC', crv: 'P-256', alg: 'ES256', use: 'sig', x, y }] });
 save('servers.json', {
-	ours: { socket: 'ws://bench.local:8080/realtime/v1', http: 'http://bench.local:8080/realtime/v1', key: 'bench', tokens },
+	ours: {
+		socket: 'ws://bench.local:8080/realtime/v1',
+		http: 'http://bench.local:8080/realtime/v1',
+		database: 'postgres://postgres@127.0.0.1:5432/postgres',
+		key: 'bench',
+		tokens
+	},
 	theirs: {
 		socket: 'ws://realtime-dev.localhost:4000/socket',
 		http: 'http://realtime-dev.localhost:4000',
+		database: 'postgres://supabase_admin:postgres@127.0.0.1:5433/postgres',
 		key: token({ role: 'anon', iss: 'supabase' }),
 		tokens
 	}

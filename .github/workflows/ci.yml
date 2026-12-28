@@ -339,6 +339,14 @@ jobs:
   data-realtime:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 30
     env:
       REALTIME_IMAGE: supabase/realtime:v2.196.3@sha256:054530c4db95d4d16dee2e2a82d13cf8bd5dc9ae4f338206a6069750b10f9ede
       POSTGRES_IMAGE: supabase/postgres:17.12.0.013@sha256:1609fec2bcbc10119c7d67684ac7f8e673c32eab4abdf04e3603bb6cfe844138
@@ -357,11 +365,11 @@ jobs:
           mkdir "$RUNNER_TEMP/realtime"
           node data/conformance/realtime/keys.mjs "$RUNNER_TEMP/realtime"
           echo '127.0.0.1 bench.local realtime-dev.localhost' | sudo tee -a /etc/hosts
-      # It tells of who is there every 100 ms instead of every 1.5 s, and does not wait before it says no.
+      # It tells of who is there every 100 ms instead of every 1.5 s, does not wait before it says no, and lets all come at once.
       - name: Supabase's server
         run: |
           docker network create supabase
-          docker run -d --name db --network supabase -e POSTGRES_PASSWORD=postgres \
+          docker run -d --name db --network supabase -p 127.0.0.1:5433:5432 -e POSTGRES_PASSWORD=postgres \
             "$POSTGRES_IMAGE" postgres -c config_file=/etc/postgresql/postgresql.conf
           for _ in $(seq 1 60); do
             docker exec -e PGPASSWORD=postgres db psql -qh 127.0.0.1 -U supabase_admin -d postgres \
@@ -377,14 +385,24 @@ jobs:
             -e SECRET_KEY_BASE="$(openssl rand -hex 32)" -e RELEASE_COOKIE="$(openssl rand -hex 28)" \
             -e ERL_AFLAGS='-proto_dist inet_tcp' -e GEN_RPC_SOCKET_IP=127.0.0.1 -e CLUSTER_STRATEGIES= \
             -e PRESENCE_BROADCAST_PERIOD_IN_MS=100 -e CLIENT_PRESENCE_MAX_CALLS=100 \
+            -e TENANT_MAX_EVENTS_PER_SECOND=10000 -e TENANT_MAX_JOINS_PER_SECOND=1000 -e TENANT_MAX_BYTES_PER_SECOND=100000000 \
             -e CHANNEL_ERROR_BACKOFF_MS=1 -e CONNECT_ERROR_BACKOFF_MS=1 "$REALTIME_IMAGE"
       - name: Build oxa-data
         working-directory: data
         run: cargo build --locked --example direct
+      # This service finds in the database what the agent makes there.
+      - name: The same tables in both databases
+        run: |
+          ours=postgres://postgres@127.0.0.1:5432/postgres
+          theirs=postgres://supabase_admin:postgres@127.0.0.1:5433/postgres
+          psql -qXv ON_ERROR_STOP=1 -d "$ours" -f data/tests/platform.sql -f data/tests/agent.sql -f data/tests/changes.sql
+          for database in "$ours" "$theirs"; do
+            psql -qXv ON_ERROR_STOP=1 -d "$database" -f data/conformance/realtime/tables.sql
+          done
       - name: The same clients to both
         run: |
           OXA_DIRECT_JWKS="$RUNNER_TEMP/realtime/jwks.json" \
-            data/target/debug/examples/direct 127.0.0.1:1 authenticator 127.0.0.1:8080 1 public &
+            data/target/debug/examples/direct 127.0.0.1:5432 postgres 127.0.0.1:8080 4 public &
           for _ in $(seq 1 90); do
             curl -fs -o /dev/null http://127.0.0.1:4000/healthcheck &&
               curl -fs -o /dev/null http://127.0.0.1:8080/healthz && break

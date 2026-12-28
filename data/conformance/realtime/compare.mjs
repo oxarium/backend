@@ -1,33 +1,53 @@
-// The same clients against `/realtime/v1` of this service and Supabase's own server: node compare.mjs <dir with servers.json>
+// The same clients against `/realtime/v1` of this service and Supabase's own server:
+// node compare.mjs <dir with servers.json> [only these checks…]
 //
-// What `realtime-js` and plain sockets are told, step for step, has to be the same. A difference that is known stands in
+// What `realtime-js` and plain sockets are told, step for step, has to be the same, also of what changes in the tables of
+// tables.sql, which both have. A difference that is known stands in
 // known-differences.json with both sides and its reason; one that is not listed fails the run, and so does an entry that
 // no difference needs any more.
 
+import { execFile } from 'node:child_process';
 import { request } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { RealtimeClient } from '@supabase/realtime-js';
 
-const [dir] = process.argv.slice(2);
+const [dir, ...only] = process.argv.slice(2);
 /** Nothing more is said once it was quiet for so long. Supabase's server is told to tell of who is there every 100 ms. */
 const QUIET_MS = 700;
 const PATIENCE_MS = 12_000;
+/** Supabase's server gets ready for the changes of tables when somebody listens for the first time. */
+const FIRST_MS = 90_000;
 
 const sleep = (ms, value) => new Promise((resolve) => setTimeout(resolve, ms, value));
 const UUID = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi;
-const text = (value) => value.replace(UUID, '<uuid>').replace(/\d+ seconds ago/, '<n> seconds ago');
+/** When something was committed: it has to look the same. */
+const COMMITTED = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/;
+function text(value) {
+	if (value.length > 1000) return `<${value.length} characters>`;
+	if (COMMITTED.test(value)) return value.replace(/\d/g, '0');
+	return value.replace(UUID, '<uuid>').replace(/\d+ seconds ago/, '<n> seconds ago');
+}
 
 /** What tells apart who has one key, by the server's name for it and the client's. */
 const REFERENCE = /^(phx_ref|phx_ref_prev|presence_ref)$/;
 
+/** The columns of a row, which are always written like this. */
+const isColumn = (one) => one && Object.keys(one).sort().join() === 'name,type';
+
 /** Without what is different every time, and with its fields in order. */
 function plain(value) {
 	if (typeof value === 'string') return text(value);
-	if (Array.isArray(value)) return value.map(plain);
+	if (Array.isArray(value)) {
+		const columns = value.length > 0 && value.every(isColumn);
+		return columns ? value.map(({ name, type }) => `${name} ${type}`).join(', ') : value.map(plain);
+	}
 	if (!value || typeof value !== 'object') return value ?? null;
 	const fields = Object.keys(value).sort();
-	return Object.fromEntries(fields.map((name) => [text(name), REFERENCE.test(name) ? '<ref>' : plain(value[name])]));
+	// Of a row with many columns: how many it has, and those that say something.
+	const said = fields.length > 20 ? fields.filter((name) => value[name] !== null) : fields;
+	const plainly = said.map((name) => [text(name), REFERENCE.test(name) ? '<ref>' : plain(value[name])]);
+	return Object.fromEntries(said === fields ? plainly : [['<fields>', fields.length], ...plainly]);
 }
 
 /**
@@ -51,23 +71,111 @@ function read(data) {
 	return { ...told, payload: json === 1 ? JSON.parse(next(bytes.length)) : bytes.toString('hex', at) };
 }
 
+/** Who hears of the last change of each step, which is noted nowhere. */
+const WATCHER = 'the watcher';
+
 class Run {
 	steps = [];
 	#heard = {};
 	#last = 0;
+	/** What the numbers stand for that a server gives to what somebody wants to hear of. */
+	#wanted = new Map();
+	#awaited = new Set();
 
 	constructor(server) {
 		this.server = server;
 	}
 
+	/** With what they stand for instead of the numbers. */
+	#named(message) {
+		const [event, payload] = Array.isArray(message) ? message.slice(3) : [message.event, message.payload];
+		const wanted = event === 'phx_reply' && payload.response?.postgres_changes;
+		if (Array.isArray(wanted)) {
+			payload.response.postgres_changes = wanted.map(({ id, ...one }) => {
+				this.#wanted.set(id, Object.keys(one).sort().map((name) => one[name]).join(' '));
+				return { ...one, id: typeof id };
+			});
+		}
+		// A client looks for its numbers in there: one that is there twice says no more.
+		if (event === 'postgres_changes') payload.ids = [...new Set(payload.ids.map((id) => this.#wanted.get(id) ?? 'of nobody'))].sort();
+		// The original says which kind of error it was before the sentence.
+		if (event === 'system') payload.message = payload.message.replace(/ERROR \w{5} \(\w+\) /, '');
+		return message;
+	}
+
 	#listen(name, socket) {
 		const note = (what) => {
+			for (const one of this.#awaited) if (one.name === name) one.look(what);
+			if (name === WATCHER) return;
 			this.#last = Date.now();
-			(this.#heard[name] ??= []).push(plain(what));
+			(this.#heard[name] ??= []).push(plain(this.#named(what)));
 		};
 		socket.binaryType = 'arraybuffer';
 		socket.addEventListener('message', ({ data }) => note(read(data)));
 		socket.addEventListener('close', ({ code }) => note({ closed: code }));
+	}
+
+	/** The first message to somebody that is one of these. */
+	#until(name, is) {
+		return new Promise((resolve) => {
+			const one = { name, look: (message) => is(message) && this.#awaited.delete(one) && resolve(message) };
+			this.#awaited.add(one);
+		});
+	}
+
+	/** Each of these in a transaction of its own, by the project's own programs. */
+	async sql(...all) {
+		const commands = all.flatMap((sql) => ['-c', sql]);
+		await promisify(execFile)('psql', ['-qXv', 'ON_ERROR_STOP=1', '-d', this.server.database, ...commands]);
+	}
+
+	/** What everybody hears of what these do to the tables. */
+	async changes(name, ...all) {
+		await this.step(name, async () => {
+			const id = (this.server.steps = (this.server.steps ?? 0) + 1);
+			const told = this.#until(WATCHER, (message) => message[4]?.data?.record?.id === id);
+			await this.sql(...all, `INSERT INTO done VALUES (${id})`);
+			await told;
+			return null;
+		});
+	}
+
+	/** Has somebody hear of the last change of each step. */
+	async watches() {
+		await this.sql('TRUNCATE news, notes, things, kinds, pairs, "Odd names", whole, long, bare, closed, partly');
+		const listens = this.#until(WATCHER, (message) => message[3] === 'system' && message[4].status === 'ok');
+		await this.joins(WATCHER, [{ event: 'INSERT', schema: 'public', table: 'done' }]);
+		const never = sleep(FIRST_MS).then(() => Promise.reject(new Error('nobody can listen')));
+		await Promise.race([listens, never]);
+		await this.changes('nothing');
+	}
+
+	/** Until somebody hears whether they are told of changes. */
+	said(name) {
+		return this.#until(name, (message) => (message[3] ?? message.event) === 'system' || message[4]?.status === 'error');
+	}
+
+	/** Somebody wants to hear of these changes. */
+	async joins(name, wanted, token) {
+		const socket = await this.socket(name);
+		const config = { postgres_changes: wanted };
+		await socket.say(['1', '1', 'realtime:changes', 'phx_join', { config, ...(token && { access_token: token }) }]);
+		return socket;
+	}
+
+	/** Several who want to hear of changes, and hear whether they do: what each of them wants, by their names. */
+	async listeners(step, wanted, token) {
+		const sockets = {};
+		await this.step(step, async () => {
+			const all = Object.entries(wanted).map(async ([name, wanted]) => {
+				const said = this.said(name);
+				sockets[name] = await this.joins(name, [wanted].flat(), token);
+				await said;
+			});
+			await Promise.all(all);
+			return null;
+		});
+		return sockets;
 	}
 
 	/** Does something, waits until all is quiet, and keeps what came of it and what everybody heard meanwhile. */
@@ -99,7 +207,10 @@ class Run {
 		const socket = new WebSocket(`${this.server.socket}/websocket?${all}`);
 		this.#listen(name, socket);
 		await new Promise((resolve, reject) => Object.assign(socket, { onopen: resolve, onerror: reject }));
-		return { say: async (message) => socket.send(typeof message === 'string' ? message : JSON.stringify(message)) };
+		return {
+			say: async (message) => socket.send(typeof message === 'string' ? message : JSON.stringify(message)),
+			leave: async () => socket.close()
+		};
 	}
 
 	/** The status and the body of an answer to a handshake. */
@@ -143,6 +254,68 @@ function body(pieces) {
 /** Until the client says how it went. */
 const joined = (channel) => new Promise((resolve) => channel.subscribe((status, error) => resolve([status, error?.message ?? null])));
 const broadcast = (event, payload) => ({ type: 'broadcast', event, payload });
+
+/** What somebody wants to hear of a table. */
+const of = (table, more) => ({ event: '*', schema: 'public', table, ...more });
+/** The people of `tokens`. */
+const [ONE, TWO] = [1, 2].map((n) => `'00000000-0000-4000-8000-00000000000${n}'`);
+
+const FILTERS = [
+	...['id=eq.2', 'id=neq.2', 'id=lt.3', 'id=lte.3', 'id=gt.2', 'id=gte.2', 'id=eq.-5', 'id=in.(1,4,9)', 'id=not.in.(1,4,9)'],
+	...['id=not.eq.2', 'id=not.gt.2', 'id=is.null', 'id=eq.1,id=eq.2', 'id=gt.1,name=like.%e%', 'id=gte.1,id=lte.4,price=lt.5'],
+	...['price=eq.1.5', 'price=gt.9.99', 'price=gte.9.99', 'price=in.(10,1.500)', 'size=gt.1', 'size=eq.1e10', 'size=lt.1e11'],
+	...['name=eq.pen', 'name=neq.pen', 'name=eq.', 'name=eq.null', 'name=in.(pen,pencil)', 'name=gt.p', 'name=eq."a, \\"b\\""'],
+	...['name=in.(pen,"a, \\"b\\"")', 'name=like.pen%', 'name=not.like.pen%', 'name=ilike.PEN_IL', 'name=match.^pen(cil)?$'],
+	...['name=imatch.^PENC', 'name=not.match.^pen', 'name=is.null', 'name=not.is.null', 'name=isdistinct.pen'],
+	...['nick=eq.pencil', 'nick=like.pen%', 'nick=in.(x,PEN)', 'code=eq.A1', 'code=eq.', 'code=in.("1,2",a1)', 'pad=eq.ab', 'pad=eq."(a)"'],
+	...['open=is.true', 'open=is.false', 'open=is.unknown', 'open=not.is.true', 'open=eq.false', 'open=eq.true', 'open=neq.true'],
+	...['mood=eq.sad', 'mood=gt.sad', 'mood=in.(sad,happy)', 'day=eq.2026-01-01', 'day=lt.2026-06-02', 'at=gt.2026-06-01T00:00:00Z'],
+	...['at=lt.2026-06-01T02:00:01+02:00', 'owner=eq.00000000-0000-4000-8000-000000000001', 'owner=neq.00000000-0000-4000-8000-000000000001']
+];
+
+/** Of table `things`. */
+const WRONG = [
+	...['', 'id', 'id=', 'id=eq', 'id=1', 'id=is.1', 'id=dance.1', 'id=eq.one', 'id=eq.', 'id=eq.1.5', 'id=in.1', 'id=in.()', 'id=in.(1,x)'],
+	...['nobody=eq.1', 'id=like.1%', 'id=match.1', 'name=match.a(', 'name=is.true', 'name=is.nothing', 'open=eq.maybe', 'mood=eq.angry'],
+	...['at=eq.yesterday noon', 'owner=eq.1', 'id=eq.99999999999999999999', 'ID=eq.1', ' id=eq.1', 'id=eq.1,', 'id=eq.1,name', 'id=not.1'],
+	`id=in.(${Array.from({ length: 101 }, (_, n) => n)})`
+];
+
+/** Of the columns of table `kinds`. */
+const VALUES = {
+	small: ['-3'],
+	large: ['-1', '9007199254740993'],
+	exact: ['1.5', '-0.001'],
+	any_number: ['1.50', '12345678901234567890.123456789', "'NaN'", '0.00000001'],
+	single: ['1.1', "'Infinity'", '1e-20'],
+	float: ['0.1', "'NaN'", "'-Infinity'", '1e300', '100000'],
+	yes: ['true', 'false'],
+	pad: ["'ab'", "''"],
+	code: ["'abc'", "'ab  '"],
+	words: ["''", "'null'", "E'a\\nb\\t\"\\\\ é 😀'", "'{}'"],
+	uid: ["'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'"],
+	bytes: ["'\\x00ff'", "''"],
+	day: ["'2026-02-28'", "'infinity'", "'0044-03-15 BC'"],
+	hour: ["'12:34:56.789'", "'24:00'"],
+	hour_there: ["'12:34:56+07'"],
+	at: ["'2026-02-28 12:34:56.123456'", "'2026-02-28'", "'infinity'"],
+	at_there: ["'2026-02-28 12:34:56.1+07'", "'2026-02-28Z'", "'-infinity'"],
+	long: ["'1 year 2 mons 3 days 04:05:06.5'", "'-1 day'"],
+	doc: [`'{"b": 1, "a": [1,  2.50, null], "b": 2}'`, "'null'", "'\"text\"'"],
+	docb: [`'{"b": 1, "a": [1,  2.50, null], "b": 2}'`, "'null'", "'[]'"],
+	host: ["'10.0.0.1'", "'10.0.0.0/8'", "'::1'"],
+	net: ["'10.0.0.0/8'"],
+	tags: ["'{}'", `ARRAY['a', NULL, 'NULL', '', 'b,"c', '{}']`],
+	numbers: ["'{1,NULL,3}'"],
+	deep: ["'{{1,2},{3,4}}'"],
+	mood: ["'happy'"],
+	moods: ["'{sad,happy}'"],
+	short: ["'abc'"],
+	address: ["('a street', 12345)"],
+	span: ["'[1,5)'", "'empty'"],
+	bits: ["B'101'"],
+	nick: ["'Pen'"]
+};
 
 const CHECKS = {
 	async 'a broadcast'(run) {
@@ -284,15 +457,175 @@ const CHECKS = {
 		await say('bytes', '/room/events/drawn', new Uint8Array([1, 0, 255]), { 'content-type': 'application/octet-stream' });
 		await say('another kind', '/room/events/moved', 'text', { 'content-type': 'text/plain' });
 		await say('private by its address', '/room/events/moved?private=true', { x: 3 });
+	},
+
+	async 'what a change says'(run) {
+		await run.watches();
+		await run.listeners('somebody listens', { visitor: of('news') });
+		await run.changes('an insert', `INSERT INTO news VALUES (1, 'é "x"', '2026-12-28')`);
+		await run.changes('an update', 'UPDATE news SET title = NULL');
+		await run.changes('an update of nothing', 'UPDATE news SET title = title');
+		await run.changes('another key', 'UPDATE news SET id = 2');
+		await run.changes('a delete', 'DELETE FROM news');
+		await run.changes('three rows', "INSERT INTO news SELECT n, 'title ' || n FROM generate_series(10, 12) n");
+		await run.changes('a row that was there', "INSERT INTO news VALUES (10, 'x') ON CONFLICT (id) DO UPDATE SET title = excluded.title");
+		await run.changes('what is taken back', 'BEGIN; INSERT INTO news VALUES (30); ROLLBACK');
+		await run.changes('an insert and an update at once', "INSERT INTO news VALUES (40, 'a'); UPDATE news SET title = 'b' WHERE id = 40");
+		await run.changes('an insert and a delete at once', 'INSERT INTO news VALUES (41); DELETE FROM news WHERE id = 41');
+		await run.changes('no row of it', 'UPDATE news SET title = NULL WHERE id = 0');
+		await run.changes('all rows at once', 'TRUNCATE news');
+		await run.changes('another table', "INSERT INTO pairs VALUES (1, 'b', 'c')");
+	},
+
+	async 'who asks for what'(run) {
+		await run.watches();
+		await run.listeners('they listen', {
+			inserts: of('news', { event: 'INSERT' }),
+			updates: of('news', { event: 'UPDATE' }),
+			deletes: of('news', { event: 'DELETE' }),
+			'small letters': of('news', { event: 'insert' }),
+			several: [of('news'), of('news', { event: 'INSERT' }), of('pairs'), of('news', { filter: 'id=gt.1' })],
+			'the same twice': [of('news'), of('news')],
+			'a schema': { event: '*', schema: 'public' },
+			'all tables': of('*'),
+			'one column': of('news', { select: ['title'] }),
+			'one column by its name': of('news', { select: 'title' }),
+			'an unknown field': of('news', { color: 'red' }),
+			nothing: []
+		});
+		await run.changes('an insert', "INSERT INTO news VALUES (1, 'a', '2026-01-01')");
+		await run.changes('another', "INSERT INTO news VALUES (2, 'b', '2026-01-02')");
+		await run.changes('an update', "UPDATE news SET title = 'c' WHERE id = 2");
+		await run.changes('a delete', 'DELETE FROM news');
+		await run.changes('a key of two columns', "INSERT INTO pairs VALUES (1, 'b', 'c')");
+		await run.changes('one of them changes', 'UPDATE pairs SET a = 2');
+		await run.changes('that row goes', 'DELETE FROM pairs');
+	},
+
+	async 'what cannot be followed'(run) {
+		await run.watches();
+		const wrong = {
+			'no such table': of('nothing'),
+			'not in the publication': of('silent'),
+			'no such schema': of('news', { schema: 'nowhere' }),
+			'no schema': { event: '*', table: 'news' },
+			'only an event': { event: '*' },
+			'no event': { schema: 'public', table: 'news' },
+			'an unknown event': of('news', { event: 'DANCE' }),
+			'no key': of('bare'),
+			'one of two': [of('news'), of('nothing')],
+			'an unknown column': of('news', { select: ['nobody'] }),
+			'no column': of('news', { select: [] })
+		};
+		for (const filter of WRONG) wrong[filter] = of('things', { filter });
+		const sockets = await run.listeners('what is said of it', wrong);
+		await run.changes('who hears of an insert', 'INSERT INTO news VALUES (1)');
+		await run.changes('who hears of a delete', 'DELETE FROM news');
+		await run.changes('a table without a key', 'INSERT INTO bare VALUES (1)');
+		await run.step('all go', async () => Object.values(sockets).map((socket) => socket.leave()) && null);
+	},
+
+	async 'filters'(run) {
+		await run.watches();
+		await run.listeners('they listen', Object.fromEntries(FILTERS.map((filter) => [filter, of('things', { filter })])));
+		const things = [
+			`(1, 'pen', 'Pen', 1.50, 1.5, true, 'sad', '2026-01-01Z', '2026-01-01', ${ONE}, 'A1', 'ab')`,
+			`(2, 'a, "b"', 'X', 10, -1.25, false, 'ok', '2026-06-01Z', '2026-06-01', ${TWO}, 'a1', 'AB')`,
+			`(3)`,
+			`(4, 'pencil', 'PENCIL', 9.99, 1e10, NULL, NULL, '2027-01-01Z', NULL, NULL, '', '')`,
+			`(-5, 'null', 'true', 0, 0, true, 'happy', 'infinity', '-infinity', ${ONE}, '1,2', '(a)')`
+		];
+		for (const row of things) await run.changes(`the row ${row}`, `INSERT INTO things VALUES ${row}`);
+		await run.changes('updates', "UPDATE things SET name = 'pen', price = 10 WHERE id > 1");
+		await run.changes('deletes', 'DELETE FROM things');
+	},
+
+	async 'kinds of values'(run) {
+		await run.watches();
+		await run.listeners('somebody listens', {
+			visitor: ['kinds', 'Odd names', 'whole', 'long'].map((table) => of(table)),
+			'no number': of('kinds', { filter: 'float=eq.NaN' })
+		});
+		await run.changes('nothing', 'INSERT INTO kinds (id) VALUES (1)');
+		for (const [column, values] of Object.entries(VALUES)) {
+			const rows = values.map((value, n) => `(${n + 10}, ${value})`).join(', ');
+			await run.changes(column, 'TRUNCATE kinds', `INSERT INTO kinds (id, ${column}) VALUES ${rows}`);
+		}
+		await run.changes('odd names', `INSERT INTO "Odd names" VALUES (1, 'x', 'y', 'z')`);
+		await run.changes('an odd key', `UPDATE "Odd names" SET "Id" = 2`);
+		await run.changes('a row of which all is written down', "INSERT INTO whole VALUES (1, 'a')");
+		await run.changes('its update', "UPDATE whole SET title = 'b'");
+		await run.changes('its delete', 'DELETE FROM whole');
+		await run.changes('a long row', "INSERT INTO long VALUES (1, 'title', repeat('x', 100000))");
+		await run.changes('a long column that stays', "UPDATE long SET title = 'other'");
+		await run.changes('a longer row', "INSERT INTO long VALUES (2, 'title', repeat('x', 500000))");
+		await run.changes('a row that is too long', "INSERT INTO long VALUES (3, 'title', repeat('x', 1100000))");
+	},
+
+	async 'who may read what'(run) {
+		const { user, other } = run.server.tokens;
+		await run.watches();
+		const { one } = await run.listeners('one person', { one: of('notes') }, user);
+		await run.listeners('another', { other: of('notes') }, other);
+		await run.listeners('visitors', { visitor: of('notes'), closed: of('closed'), partly: of('partly') });
+		await run.changes('a row of the one', `INSERT INTO notes VALUES (1, ${ONE}, 'mine', 's')`);
+		await run.changes('an open row of the other', `INSERT INTO notes VALUES (2, ${TWO}, 'open to all', 's')`);
+		await run.changes('a row of nobody', "INSERT INTO notes VALUES (3, NULL, 'x', 's')");
+		await run.changes('the other has it now', `UPDATE notes SET owner = ${TWO} WHERE id = 1`);
+		await run.changes('a table that is closed', "INSERT INTO closed VALUES (1, 'a')");
+		await run.changes('a table that is partly closed', "INSERT INTO partly VALUES (1, 'a', 's')");
+		await run.changes('a delete there', 'DELETE FROM partly');
+		await run.step('the one becomes the other', async () => {
+			await one.say(['1', '2', 'realtime:changes', 'access_token', { access_token: other }]);
+			await sleep(5000);
+			return null;
+		});
+		await run.changes('a row of the other', `INSERT INTO notes VALUES (4, ${TWO}, 'mine', 's')`);
+		await run.changes('deletes', 'DELETE FROM notes');
+	},
+
+	async 'as an app hears of changes'(run) {
+		await run.watches();
+		const [app, old] = [run.client('app'), run.client('old', { vsn: '1.0.0' })];
+		const given = [];
+		const wants = (channel, more) => channel.on('postgres_changes', of('news', more), (change) => given.push(change));
+		const room = wants(wants(app.channel('changes'), { event: 'INSERT' }), { filter: 'id=gt.1' });
+		const same = wants(old.channel('changes', { config: { broadcast: { self: true } } }), {});
+		const listens = async (name, channel) => {
+			const said = run.said(name);
+			const how = await joined(channel);
+			await said;
+			return how;
+		};
+		await run.step('the app listens', () => listens('app', room));
+		await run.step('an older one listens', () => listens('old', same));
+		await run.changes('an insert', "INSERT INTO news VALUES (1, 'a', '2026-01-01'), (2, 'b', NULL)");
+		await run.step('what they are given', async () => given.splice(0).sort((a, b) => a.new.id - b.new.id));
+		await run.changes('an update', "UPDATE news SET title = 'c' WHERE id = 2");
+		await run.changes('a delete', 'DELETE FROM news WHERE id = 2');
+		await run.step('what they are given of that', async () => given.splice(0).map((change) => change.eventType).sort());
+		await run.step('a broadcast in the same room', () => same.send(broadcast('moved', { x: 1 })));
+		await run.step('the app goes', () => room.unsubscribe());
+		await run.changes('an insert without it', 'INSERT INTO news VALUES (3)');
 	}
 };
+
+/** Of a step only what is not the same: those who hear something else, and what came of it. */
+function apart(ours, theirs) {
+	const same = (name) => isDeepStrictEqual(ours.heard[name], theirs.heard[name]);
+	return [ours, theirs].map(({ result, heard }) => {
+		return { result, heard: Object.fromEntries(Object.entries(heard).filter(([name]) => !same(name))) };
+	});
+}
 
 const servers = JSON.parse(readFileSync(`${dir}/servers.json`, 'utf8'));
 const { differences } = JSON.parse(readFileSync(new URL('known-differences.json', import.meta.url), 'utf8'));
 const unused = new Set(differences.map(({ step }) => step));
 const found = [];
-let steps = 0;
+let [steps, listed] = [0, 0];
+const said = [];
 for (const [check, work] of Object.entries(CHECKS)) {
+	if (only.length > 0 && !only.includes(check)) continue;
 	const run = async (server) => {
 		const one = new Run(server);
 		await work(one).catch((error) => one.steps.push({ name: 'it ended', result: String(error), heard: {} }));
@@ -303,17 +636,21 @@ for (const [check, work] of Object.entries(CHECKS)) {
 		const step = `${check}: ${(ours[at] ?? theirs[at]).name}`;
 		steps += 1;
 		if (isDeepStrictEqual(ours[at], theirs[at])) continue;
-		const { name: _, ...mine } = ours[at] ?? {};
-		const { name: __, ...original } = theirs[at] ?? {};
+		const never = { result: 'never came to it', heard: {} };
+		const [mine, original] = apart(ours[at] ?? never, theirs[at] ?? never);
 		const known = differences.find((one) => one.step === step);
-		if (known && isDeepStrictEqual([known.ours, known.theirs], [mine, original])) unused.delete(step);
-		else found.push({ step, ours: mine, theirs: original });
+		if (known && isDeepStrictEqual([known.ours, known.theirs], [mine, original])) {
+			unused.delete(step);
+			listed += 1;
+		} else found.push({ step, ours: mine, theirs: original });
 	}
 }
 writeFileSync(`${dir}/differences.json`, `${JSON.stringify(found, null, 2)}\n`);
 for (const { step, ours, theirs } of found) {
-	console.log(`DIFFERENT ${step}\n  ours   ${JSON.stringify(ours)}\n  theirs ${JSON.stringify(theirs)}`);
+	said.push(`DIFFERENT ${step}`, `  ours   ${JSON.stringify(ours)}`, `  theirs ${JSON.stringify(theirs)}`);
 }
-for (const step of unused) console.log(`NOT NEEDED ${step}`);
-console.log(`${steps} steps, ${found.length} different and not known, ${differences.length - unused.size} known`);
+if (only.length > 0) unused.clear();
+for (const step of unused) said.push(`NOT NEEDED ${step}`);
+said.push(`${steps} steps, ${found.length} different and not known, ${listed} known`);
+await new Promise((resolve) => process.stdout.write(`${said.join('\n')}\n`, resolve));
 process.exit(found.length + unused.size === 0 ? 0 : 1);
