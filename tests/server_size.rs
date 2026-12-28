@@ -258,8 +258,11 @@ async fn what_fills_a_server_goes_on_when_its_agent_keeps_more_of_it() {
     let error = &r.body["errors"][0];
     assert_eq!((&error["code"], &error["limit"]), (&json!("does_not_fit"), &json!(704 * MIB)), "{}", r.text);
     assert_eq!(containers(&server).await, now);
-    gets("web", 256).await.assert(StatusCode::OK, "");
+    gets("web", 128).await.assert(StatusCode::OK, "");
     server.rest().await;
+    // It counts 64 MiB now, beside 112 and 128. A new one counts 256, of 588 in all.
+    let node = seen(&server).await;
+    assert_eq!(node["allocated"]["memory_bytes"], 304 * MIB, "{node}");
     let d = ends(&server, deploys(&server, other, &["web"], 1, ONE).await).await;
     assert_eq!(d["status"], "ready", "{d}");
 }
