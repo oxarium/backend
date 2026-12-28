@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use http::StatusCode;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::common::server::{Server, address_of};
@@ -14,6 +16,11 @@ use crate::common::{Auth, Resp};
 
 /// What is given to a sandbox and nobody else may read.
 pub const SECRET: &str = "s3cret-9c2e-of-the-caller";
+
+/// Until when a server may start what it was told to do.
+pub fn deadline(order: &Value) -> OffsetDateTime {
+    OffsetDateTime::parse(order["deadline"].as_str().unwrap(), &Rfc3339).unwrap()
+}
 
 pub struct Site {
     pub server: Server,
@@ -71,11 +78,16 @@ impl Site {
 
     /// It has read what it is to do, and says this of its sandboxes.
     pub async fn says(&self, sandboxes: &[Value]) {
+        self.says_all(sandboxes, json!([])).await;
+    }
+
+    /// And this of what it was told to do in them.
+    pub async fn says_all(&self, sandboxes: &[Value], operations: Value) {
         let desired = self.server.node.desired(0, 0).await;
         desired.assert(200, "");
         let generation = desired.body["generation"].as_i64().unwrap();
         for _ in 0..40 {
-            let r = self.server.node.report(generation, json!(sandboxes), json!([])).await;
+            let r = self.server.node.report(generation, json!(sandboxes), operations.clone()).await;
             if r.status != 429 {
                 return r.assert(200, "");
             }
@@ -106,6 +118,41 @@ impl Site {
     /// Its container is gone, for this reason.
     pub async fn is_gone(&self, id: &Value, end: &str) {
         self.says(&[Self::word(id, "stopped", &json!({ "end": end }))]).await;
+    }
+
+    /// What it has to do in its sandboxes, also what it may not start any more.
+    pub async fn orders(&self) -> Vec<Value> {
+        let desired = self.server.node.desired(0, 0).await;
+        desired.assert(200, "");
+        let operations = desired.body["operations"].as_array().cloned().unwrap_or_default();
+        let kinds = ["instance.exec", "sandbox.command", "sandbox.file"];
+        operations.into_iter().filter(|o| kinds.iter().any(|kind| o["kind"] == *kind)).collect()
+    }
+
+    /// Waits until it gets something of this kind that it may start.
+    pub async fn order(&self, kind: &str) -> Value {
+        for _ in 0..500 {
+            let mut orders = self.orders().await.into_iter();
+            if let Some(new) = orders.find(|o| o["kind"] == kind && deadline(o) > OffsetDateTime::now_utc()) {
+                return new;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {kind} came");
+    }
+
+    /// It says what came of that, while the sandbox runs on.
+    pub async fn did(&self, order: &Value, state: &str, message: Option<&str>, result: Value) {
+        let runs = Self::word(&order["params"]["instance_id"], "running", &json!({}));
+        let said = json!([{ "id": order["id"], "state": state, "message": message, "result": result }]);
+        self.says_all(&[runs], said).await;
+    }
+
+    /// It gets something of this kind, and says at once what came of it.
+    pub async fn does(&self, kind: &str, state: &str, message: Option<&str>, result: Value) -> Value {
+        let order = self.order(kind).await;
+        self.did(&order, state, message, result).await;
+        order
     }
 
     // -------------------------------------------------------------- whoever wants one
@@ -153,6 +200,31 @@ impl Site {
         self.server.app.post(&format!("{}/extend", Self::at(id)), who, body).await
     }
 
+    pub async fn run(&self, who: &Auth, id: &Value, body: Value) -> Resp {
+        self.server.app.post(&format!("{}/commands", Self::at(id)), who, body).await
+    }
+
+    /// A command that its caller does not wait for.
+    pub async fn sent(&self, who: &Auth, id: &Value, mut body: Value) -> Value {
+        body["wait_s"] = json!(0);
+        let r = self.run(who, id, body).await;
+        r.assert(StatusCode::CREATED, "");
+        assert_eq!((&r.body["state"], &r.body["sandbox_id"]), (&json!("waiting"), id), "{}", r.text);
+        r.body["id"].clone()
+    }
+
+    fn at_command(id: &Value, command: &Value) -> String {
+        format!("{}/commands/{}", Self::at(id), command.as_str().unwrap())
+    }
+
+    pub async fn command(&self, who: &Auth, id: &Value, command: &Value) -> Resp {
+        self.server.app.get(&Self::at_command(id, command), who).await
+    }
+
+    pub async fn end_command(&self, who: &Auth, id: &Value, command: &Value) -> Resp {
+        self.server.app.delete(&Self::at_command(id, command), who).await
+    }
+
     /// The ids of a list, and the whole of it.
     pub async fn list(&self, who: &Auth, environment: Uuid, query: &str) -> (Vec<Value>, Value) {
         let r = self.server.app.get(&format!("/v1/environments/{environment}/sandboxes{query}"), who).await;
@@ -175,7 +247,7 @@ impl Site {
 
     // -------------------------------------------------------------- behind them
 
-    /// Everything about the sandboxes was `seconds` earlier.
+    /// Everything about the sandboxes and what was done in them was `seconds` earlier.
     pub async fn later(&self, seconds: i32) {
         for of in [
             "UPDATE sandboxes SET created_at = created_at - make_interval(secs => $1), \
@@ -184,6 +256,10 @@ impl Site {
             "UPDATE sandbox_rests SET until = until - make_interval(secs => $1)",
             "UPDATE instances SET generation_since = generation_since - make_interval(secs => $1), \
                     reported_at = reported_at - make_interval(secs => $1) WHERE kind = 'sandbox'",
+            "UPDATE service_commands SET created_at = created_at - make_interval(secs => $1), \
+                    handed_at = handed_at - make_interval(secs => $1), \
+                    started_at = started_at - make_interval(secs => $1), \
+                    ended_at = ended_at - make_interval(secs => $1)",
         ] {
             sqlx::query(of).bind(seconds).execute(&self.server.app.owner_db).await.unwrap();
         }

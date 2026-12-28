@@ -12,6 +12,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::compute::exec;
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult};
 use crate::repo;
@@ -20,12 +21,16 @@ use crate::repo::sandboxes::{Changed, Open, SandboxRow, Which};
 use crate::service::AuditCtx;
 use crate::state::AppState;
 
-/// What the change of a sandbox brings with it: whoever waits hears of it, and the audit log has the end of one that
-/// has outlived the call that made it. Those of a project's own code are too many for it. `by`: who has ended it, if
-/// somebody has.
-async fn follow_up(conn: &mut PgConnection, changed: &[Changed], by: Option<&AuditCtx>) -> Result<(), sqlx::Error> {
+/// What the change of a sandbox brings with it: what was in one that has ended ends too, whoever waits hears of it, and
+/// the audit log has the end of one that has outlived the call that made it. Those of a project's own code are too many
+/// for it. `by`: who has ended it, if somebody has. Answers with all of which there is something new, commands too.
+async fn follow_up(
+    conn: &mut PgConnection,
+    changed: &[Changed],
+    by: Option<&AuditCtx>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
     if changed.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let system = AuditCtx::system();
     for c in changed {
@@ -44,8 +49,13 @@ async fn follow_up(conn: &mut PgConnection, changed: &[Changed], by: Option<&Aud
             }));
         repo::audit::insert(&mut *conn, &event).await?;
     }
-    let ids: Vec<Uuid> = changed.iter().map(|c| c.id).collect();
-    repo::commands::notify(conn, &ids).await
+    let mut ids: Vec<Uuid> = changed.iter().map(|c| c.id).collect();
+    repo::commands::notify(&mut *conn, &ids).await?;
+    let ended: Vec<Uuid> = changed.iter().filter(|c| c.ended_at.is_some()).map(|c| c.id).collect();
+    if !ended.is_empty() {
+        ids.extend(exec::end_in(conn, &ended).await?);
+    }
+    Ok(ids)
 }
 
 fn nodes_of(open: &[Open]) -> Vec<Uuid> {
@@ -83,15 +93,15 @@ async fn end_locked(
         return Ok(Effects::default());
     }
     let changed = repo::sandboxes::end(&mut *conn, ids, ended_as, detail).await?;
-    follow_up(&mut *conn, &changed, by).await?;
+    let commands = follow_up(&mut *conn, &changed, by).await?;
     let bumped = repo::fleet::bump_generations(conn, nodes, false).await?;
-    Ok(Effects { bumped, commands: changed.iter().map(|c| c.id).collect(), ..Effects::default() })
+    Ok(Effects { bumped, commands, ..Effects::default() })
 }
 
 /// A server is taken away, and nobody will say any more what becomes of its sandboxes. The caller has it locked.
 pub async fn forget_node(conn: &mut PgConnection, node_id: Uuid) -> Result<(), sqlx::Error> {
     let changed = repo::sandboxes::forget_node(&mut *conn, node_id).await?;
-    follow_up(conn, &changed, None).await
+    follow_up(conn, &changed, None).await.map(|_| ())
 }
 
 /// Their environments are about to be deleted, and the rows of the sandboxes with them. Those of their containers stay

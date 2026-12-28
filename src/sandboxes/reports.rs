@@ -6,6 +6,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::numbers::IMAGE_BYTES_MAX;
+use crate::compute::exec;
 use crate::error::AppResult;
 use crate::fleet::model::{InstanceReport, ReportedState};
 use crate::repo;
@@ -19,9 +20,10 @@ const WHY_MAX: usize = 300;
 /// What a report has told of sandboxes.
 #[derive(Debug, Default)]
 pub struct Heard {
-    /// Those with something new.
+    /// Those with something new, and commands in them.
     pub of: Vec<Uuid>,
-    /// The container of one of them is gone: the server need not have it in its desired state any longer.
+    /// The container of one of them is gone, or a command has ended: the server need not have it in its desired state
+    /// any longer.
     pub gone: bool,
 }
 
@@ -31,11 +33,15 @@ pub async fn heard(conn: &mut PgConnection, node_id: Uuid, instances: &[Instance
     if said.is_empty() {
         return Ok(Heard::default());
     }
+    // How a command has ended is said better by its own word than by the end of its sandbox.
+    let ends: Vec<_> =
+        instances.iter().filter_map(|of| Some(exec::ends(of.id, of.sandbox.as_ref()?))).flatten().collect();
+    let commands = exec::ran_on(&mut *conn, node_id, &ends).await?;
     let changed = repo::sandboxes::record(&mut *conn, node_id, &said).await?;
-    super::follow_up(&mut *conn, &changed, None).await?;
+    let of = super::follow_up(&mut *conn, &changed, None).await?;
     let (ids, ran): (Vec<Uuid>, Vec<bool>) = said.iter().filter(|s| s.gone).map(|s| (s.id, s.ran)).unzip();
     let gone = !ids.is_empty() && repo::sandboxes::gone(conn, node_id, &ids, &ran).await? > 0;
-    Ok(Heard { of: changed.iter().map(|c| c.id).collect(), gone })
+    Ok(Heard { of: [commands.of, of].concat(), gone: gone || commands.ended })
 }
 
 /// What the words about one of them mean. What cannot be read of the block was not said.

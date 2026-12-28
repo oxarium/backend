@@ -293,6 +293,10 @@ text_enum!(ActorType { Account => "account", Token => "token", System => "system
 
 text_enum!(EnvironmentKind { Production => "production", Preview => "preview" });
 
+// The operation that a server gets for a command in a container: a command itself, or a terminal. In a sandbox also
+// what asks one for its output so far or ends it, and a file on its way in or out.
+text_enum!(CommandKind { Exec => "instance.exec", Control => "sandbox.command", File => "sandbox.file" });
+
 // What a new preview gets of an add-on: one like it, or none (addons.md).
 text_enum!(AddonPreviews { Own => "own", None => "none" });
 

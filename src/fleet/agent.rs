@@ -513,7 +513,11 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         hostname = node.hostname;
         let mut instances = repo::fleet::snapshot_instances(&mut tx, node_id).await?;
         let mut operations = repo::fleet::snapshot_operations(&mut tx, node_id).await?;
-        let commands = repo::commands::open_on(&mut *tx, node_id).await?;
+        let mut commands = repo::commands::open_on(&mut *tx, node_id).await?;
+        if !crate::fleet::agent_knows(node.agent_version.as_deref(), crate::fleet::SANDBOX_SINCE) {
+            // They are not given out then, and end as ones that have not run.
+            commands.retain(|of| !of.in_sandbox);
+        }
         let starting = if instances.iter().any(|i| i.kind == crate::sandboxes::spec::KIND) {
             repo::sandboxes::starting_on(&mut *tx, node_id).await?
         } else {
@@ -924,6 +928,7 @@ pub async fn report(state: &AppState, node_id: Uuid, mut report: Report) -> AppR
     let app_ids: Vec<Uuid> = report.instances.iter().filter(|i| i.app.is_some()).map(|i| i.id).collect();
     let apps_before = repo::service_metrics::app_instances(&mut tx, node_id, &app_ids).await?;
     let changed = repo::fleet::record_instance_reports(&mut tx, node_id, &instances).await?;
+    // After the commands: the end of one that ran on in a sandbox may come with the word that it has started.
     let sandboxes = crate::sandboxes::reports::heard(&mut tx, node_id, &report.instances).await?;
     let apps_after: Vec<repo::service_metrics::AppAfter<'_>> = report
         .instances

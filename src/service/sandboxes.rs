@@ -35,7 +35,7 @@ use crate::state::AppState;
 use crate::validation::{Page, PageRequest, Validator};
 
 /// Its variables, and the words that somebody finds it by.
-const NAMES_MAX: usize = 64;
+pub(super) const NAMES_MAX: usize = 64;
 const LABELS_MAX: usize = 16;
 const LABEL_MAX_CHARS: usize = 128;
 const FOLDER_MAX_BYTES: usize = 1024;
@@ -283,7 +283,7 @@ pub(super) async fn offered(state: &AppState, whose: &Whose<'_>) -> AppResult<Ve
     Ok(all)
 }
 
-fn ended(sandbox: &SandboxRow) -> AppError {
+pub(super) fn ended(sandbox: &SandboxRow) -> AppError {
     let why = match sandbox.ended_as.as_deref() {
         Some("time_over") => "The time of this sandbox is over.",
         Some("out_of_memory") => "This sandbox has ended: what ran in it wanted more memory than it had.",
@@ -362,11 +362,18 @@ impl Found {
     }
 }
 
-/// One that the caller may go into: for a command, a file or more time. It may be starting still.
-pub(super) async fn enter(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
+/// One that the caller may go into, or might have as long as it lived.
+pub(super) async fn reach(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
     let found = found(state, caller, id).await?;
     found.admits()?;
     state.limits.sandbox_calls.check(&id)?;
+    state.limits.sandbox_calls_project.check(&found.env.project_id)?;
+    Ok(found)
+}
+
+/// One that the caller may go into: for a command, a file or more time. It may be starting still.
+pub(super) async fn enter(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
+    let found = reach(state, caller, id).await?;
     if found.sandbox.state == "ended" { Err(ended(&found.sandbox)) } else { Ok(found) }
 }
 
