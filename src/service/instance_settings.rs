@@ -1,5 +1,6 @@
 //! Instance settings set after install (contract self-host.md "Settings after install"):
-//! mail, backup storage, console OAuth, the Telegram alerts bot and the analytics mode.
+//! mail, backup storage, console OAuth, the Telegram alerts bot, the analytics mode and what all sandboxes of a server
+//! may have together.
 //!
 //! Each group is a set of the same variables `backend.env` takes. A stored group is laid
 //! under the environment at start ([`overlay`]) and parsed by [`Config::from_lookup`] like
@@ -25,6 +26,7 @@ use crate::crypto::{Aad, Keyring};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::principal::Caller;
 use crate::repo::audit::Resource;
+use crate::sandboxes::numbers::CEILING_MB;
 use crate::service::AuditCtx;
 use crate::state::AppState;
 use crate::validation::Validator;
@@ -39,12 +41,15 @@ pub enum Group {
     Oauth,
     Telegram,
     Analytics,
+    Sandboxes,
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
     Text,
     Bool,
+    /// What all sandboxes of a server may have together, or 0 ([`CEILING_MB`]).
+    Megabytes,
     /// `embedded`, `shard` or `off` (`ANALYTICS_V2` `embedded`, `on`, `off`).
     Mode,
 }
@@ -91,9 +96,12 @@ const ANALYTICS: &[Field] = &[
     text("shard_tls_sha256", "ANALYTICS_V2_SHARD_TLS_SHA256"),
     secret("shard_token", "ANALYTICS_V2_TOKEN"),
 ];
+const SANDBOXES: &[Field] =
+    &[Field { name: "memory_mb", var: "SANDBOXES_MEMORY_MB", secret: false, kind: Kind::Megabytes }];
 
 impl Group {
-    pub const ALL: [Group; 5] = [Group::Smtp, Group::Storage, Group::Oauth, Group::Telegram, Group::Analytics];
+    pub const ALL: [Group; 6] =
+        [Group::Smtp, Group::Storage, Group::Oauth, Group::Telegram, Group::Analytics, Group::Sandboxes];
 
     pub fn parse(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|g| g.name() == raw)
@@ -106,6 +114,7 @@ impl Group {
             Group::Oauth => "oauth",
             Group::Telegram => "telegram",
             Group::Analytics => "analytics",
+            Group::Sandboxes => "sandboxes",
         }
     }
 
@@ -116,6 +125,7 @@ impl Group {
             Group::Oauth => OAUTH,
             Group::Telegram => TELEGRAM,
             Group::Analytics => ANALYTICS,
+            Group::Sandboxes => SANDBOXES,
         }
     }
 
@@ -126,7 +136,7 @@ impl Group {
             Group::Smtp => &["MAIL_CAPTURE", "MAIL_DIR"],
             Group::Telegram => &["TELEGRAM_BOT_TOKEN_FILE"],
             Group::Analytics => &["ANALYTICS_V2_TOKEN_FILE"],
-            Group::Storage | Group::Oauth => &[],
+            Group::Storage | Group::Oauth | Group::Sandboxes => &[],
         }
     }
 }
@@ -204,6 +214,7 @@ fn vars_of(group: Group, stored: &Stored) -> BTreeMap<String, String> {
             match (f.kind, stored.vals.get(f.name)) {
                 (_, None | Some(Value::Null)) => None,
                 (Kind::Bool, Some(Value::Bool(b))) => Some(b.to_string()),
+                (Kind::Megabytes, Some(Value::Number(mb))) => Some(mb.to_string()),
                 (Kind::Mode, Some(Value::String(m))) => Some(match m.as_str() {
                     "shard" => "on".to_owned(),
                     other => other.to_owned(),
@@ -307,6 +318,7 @@ fn env_value(config: &Config, f: &Field) -> Option<Value> {
             "embedded" => "embedded".to_owned(),
             _ => "off".to_owned(),
         }),
+        Kind::Megabytes => raw.parse::<u32>().map_or(Value::Null, Value::from),
         Kind::Text => Value::String(raw.clone()),
     })
 }
@@ -409,6 +421,12 @@ fn merge(group: Group, body: &Value, before: Option<&Stored>) -> AppResult<Store
             (Kind::Mode, Value::String(m)) if matches!(m.as_str(), "embedded" | "shard" | "off") => {
                 next.vals.insert(f.name.to_owned(), Value::String(m.clone()));
             }
+            (Kind::Megabytes, Value::Number(mb)) => match mb.as_u64().and_then(|mb| u32::try_from(mb).ok()) {
+                Some(mb) if mb == 0 || CEILING_MB.contains(&mb) => {
+                    next.vals.insert(f.name.to_owned(), Value::from(mb));
+                }
+                _ => v.error(f.name, "out_of_range"),
+            },
             (Kind::Text, Value::String(s)) => {
                 let s = s.trim();
                 if s.chars().count() > MAX_VALUE {
@@ -564,6 +582,7 @@ async fn check_inner(state: &AppState, config: &Config, group: Group, caller_ema
         Group::Oauth => check_oauth(state, config).await,
         Group::Telegram => check_telegram(state, config).await,
         Group::Analytics => check_analytics(config).await,
+        Group::Sandboxes => Ok("a number: nothing to check".to_owned()),
     }
 }
 
