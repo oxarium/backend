@@ -252,6 +252,27 @@ pub struct Deployment {
 pub struct DeploymentChoice {
     pub service_name: String,
     pub apps: Vec<FoundApp>,
+    /// A compose file that can run in place of them.
+    #[serde(default)]
+    pub compose: Option<FoundCompose>,
+}
+
+/// A compose file of a repository, and what is in it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FoundCompose {
+    /// Its path from the top of the repository.
+    pub file: String,
+    pub services: Vec<FoundService>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FoundService {
+    pub name: String,
+    pub built: bool,
+    /// As the file has it.
+    pub image: Option<String>,
+    /// Not behind a profile that is off, and not only there for developing.
+    pub started: bool,
 }
 
 /// One of them, as a service of its own would be set up.

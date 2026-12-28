@@ -474,7 +474,7 @@ async fn several_apps_are_a_choice() {
     let shown = |name: &str, framework: &str| json!({ "name": name, "kind": "web", "root": format!("apps/{name}"), "framework": framework, "build": null });
     let worker = json!({ "name": "mailer", "kind": "worker", "root": "server", "framework": "go", "build": command });
     let apps = json!([shown("docs", "Astro"), shown("web", "Next.js"), worker]);
-    assert_eq!(d["choice"], json!({ "service_name": "web", "apps": apps }));
+    assert_eq!(d["choice"], json!({ "service_name": "web", "apps": apps, "compose": null }));
     assert!(set_up(&shop).await.is_empty());
     let left = async || {
         let services = app.get(&format!("/v1/projects/{}/services", shop.project), owner).await;
