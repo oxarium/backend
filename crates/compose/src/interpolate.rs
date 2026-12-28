@@ -25,10 +25,14 @@ pub(crate) enum How {
     Default(String),
     /// `${NAME:?text}` without a value: Compose stops with this text.
     Required(String),
+    /// The text of one of the `secrets` that is not here.
+    Secret,
     /// `${NAME:+text}` without a value: nothing is missing.
     Without,
     /// `environment: [NAME]` without a value: Compose leaves it out.
     Handed,
+    /// The example of a file with variables shows this text for it.
+    Example(String),
 }
 
 #[derive(Clone)]
@@ -289,9 +293,10 @@ mod tests {
                 let how = match &u.how {
                     How::Set => "set",
                     How::Missing => "missing",
-                    How::Default(text) | How::Required(text) => text,
+                    How::Default(text) | How::Required(text) | How::Example(text) => text,
                     How::Without => "without",
                     How::Handed => "handed",
+                    How::Secret => "secret",
                 };
                 (u.name.as_str(), how)
             })

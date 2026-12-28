@@ -4,8 +4,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::env::{Files, Look};
 use crate::finding::{Code, Finding, Place, shown};
 use crate::interpolate::{self, Broken, How, NAME_MAX, Use, Values};
+use crate::repository::{Repository, RepositoryFile, Unfit};
 use crate::units;
 use crate::yaml::{Entry, Id, Tree, Value, float_text};
 
@@ -57,6 +59,11 @@ impl fmt::Display for Path<'_> {
     }
 }
 
+/// Whether a file is only there so that Git keeps the folder.
+fn keeps_a_folder(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some(".gitkeep" | ".gitignore" | ".keep"))
+}
+
 struct Filled {
     text: Arc<str>,
     uses: Vec<Use>,
@@ -64,10 +71,39 @@ struct Filled {
     broken: Option<Broken>,
 }
 
+/// What lies beside the file: its repository, as far as somebody has looked into it.
+#[derive(Clone, Copy)]
+pub(crate) struct Beside<'b> {
+    pub repository: &'b Repository,
+    pub files: &'b Files,
+    /// What a name has whatever a file with variables says.
+    pub settled: Look<'b>,
+}
+
+/// Something of the repository that the file asks for.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    /// From the top of the repository.
+    pub path: String,
+    /// Where a service has it.
+    pub target: Option<String>,
+    /// It has variables in it.
+    pub env: bool,
+}
+
+/// What the repository has at a path.
+pub(crate) enum Found<'b> {
+    File(&'b RepositoryFile),
+    /// Its files, by their paths inside of it.
+    Folder(Vec<(&'b str, &'b RepositoryFile)>),
+    Nothing,
+}
+
 /// Reads one file, and gathers what is to be said about it.
 pub(crate) struct Reader<'t, 'v> {
     pub tree: &'t Tree,
-    values: &'v Values<'v>,
+    pub values: &'v Values<'v>,
+    pub beside: Option<Beside<'v>>,
     /// The texts with a `$` in them, by their node.
     filled: Vec<Option<Filled>>,
     left: usize,
@@ -75,13 +111,15 @@ pub(crate) struct Reader<'t, 'v> {
     pub service: Option<Arc<str>>,
     /// The names that mattered since somebody took this list.
     pub uses: Vec<Use>,
+    /// The same for what the repository was asked for.
+    pub asked: Vec<Asked>,
     pub notes: Vec<Finding>,
     pub errors: Vec<Finding>,
 }
 
 impl<'t, 'v> Reader<'t, 'v> {
     /// Fills in the whole file first, as Compose does.
-    pub fn new(tree: &'t Tree, values: &'v Values<'v>) -> Result<Self, Finding> {
+    pub fn new(tree: &'t Tree, values: &'v Values<'v>, beside: Option<Beside<'v>>) -> Result<Self, Finding> {
         let mut left = BYTES_MAX;
         let (mut filled, mut errors) = (Vec::new(), Vec::new());
         for id in tree.ids() {
@@ -101,12 +139,53 @@ impl<'t, 'v> Reader<'t, 'v> {
                 _ => None,
             });
         }
-        let (uses, notes) = (Vec::new(), Vec::new());
-        Ok(Self { tree, values, filled, left: BYTES_MAX, service: None, uses, notes, errors })
+        let (uses, asked, notes) = (Vec::new(), Vec::new(), Vec::new());
+        Ok(Self { tree, values, beside, filled, left: BYTES_MAX, service: None, uses, asked, notes, errors })
     }
 
     pub fn value_of(&self, name: &str) -> Option<Arc<str>> {
         (self.values)(name)
+    }
+
+    /// The value of a name that matters. `how`: what it is to the file as long as it has none.
+    pub fn value_or_question(&mut self, name: &str, how: How) -> Arc<str> {
+        let value = self.value_of(name);
+        let how = if value.is_some() { How::Set } else { how };
+        self.uses.push(Use { name: name.to_owned(), how });
+        value.unwrap_or_else(|| "".into())
+    }
+
+    /// What the repository has at a path of the file, for whoever has it at `target`. None: nobody can get that, and
+    /// it is said.
+    pub fn look(
+        &mut self,
+        beside: Beside<'v>,
+        (named, target): (&str, Option<&str>),
+        path: &Path<'_>,
+        place: Place,
+    ) -> Option<Found<'v>> {
+        let repository = beside.repository;
+        let Some(at) = repository.path(named) else {
+            self.error(Code::OutsideRepository, path, place, "This lies outside of the repository");
+            return None;
+        };
+        let found = match repository.files.get(&at) {
+            Some(file) => Found::File(file),
+            None => {
+                let files: Vec<_> = repository.below(&at).filter(|(path, _)| !keeps_a_folder(path)).collect();
+                if files.is_empty() { Found::Nothing } else { Found::Folder(files) }
+            }
+        };
+        let unfit = repository.unfit.get(&at).map(|unfit| match unfit {
+            Unfit::TooLarge => "A service can get 64 files of the repository, and 512 KiB in them. This is more",
+            Unfit::NoText => "A service gets texts out of the repository, and something here is none",
+        });
+        self.asked.push(Asked { path: at, target: target.map(Into::into), env: false });
+        if let Some(message) = unfit {
+            self.error(Code::FileUnfit, path, place, message);
+            return None;
+        }
+        Some(found)
     }
 
     // -----------------------------------------------------------------------------------------------

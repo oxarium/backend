@@ -3,10 +3,12 @@
 use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::Arc;
 
-use crate::access::{Path, Reader};
+use crate::access::{Asked, Found, Path, Reader};
 use crate::file::{Section, Sections, Shared};
-use crate::finding::{Code, Finding, Place};
+use crate::finding::{Code, Finding, Place, shown};
 use crate::interpolate::{self, How, Use};
+use crate::own;
+use crate::repository::{Fault, FromDockerfile, RepositoryFile};
 use crate::units::{self, Mount, Port};
 use crate::words;
 use crate::yaml::{Entry, Id, Value};
@@ -40,11 +42,19 @@ pub(crate) enum Start {
     Profile,
 }
 
+#[derive(Clone)]
 pub(crate) struct Service {
     pub name: Arc<str>,
+    /// It runs once before this other service of the file starts, with the image and the disks of that one.
+    pub before: Option<Arc<str>>,
     pub place: Place,
     pub start: Start,
+    /// Whoever wants one of them has it started as well.
+    pub profiles: Vec<Arc<str>>,
     pub image: Option<(Arc<str>, Place)>,
+    pub build: Option<Build>,
+    /// It runs an image that is built here, also where another service has the `build` for it.
+    pub is_built: bool,
     pub command: Option<Vec<Arc<str>>>,
     pub entrypoint: Option<Vec<Arc<str>>>,
     pub user: Option<Arc<str>>,
@@ -68,10 +78,15 @@ pub(crate) struct Service {
     /// Where something of the server was to stand, or a file that is not here.
     pub lost: Vec<String>,
     pub files: Vec<ServiceFile>,
+    /// Folders of the repository, with their files by the paths inside of them.
+    pub folders: Vec<(String, Vec<ServiceFile>)>,
     pub depends_on: Vec<Dependency>,
     pub health: Option<Health>,
     pub ports: Vec<(Port, Place)>,
     pub expose: Vec<(Port, Place)>,
+    /// Where the labels for a proxy have its page: the port, and the hosts.
+    pub labelled: Option<u16>,
+    pub hosts: Vec<String>,
     pub cpus: Option<f64>,
     pub memory: Option<i64>,
     /// `mem_reservation`, or what `deploy` reserves.
@@ -80,15 +95,30 @@ pub(crate) struct Service {
     pub restart: Option<String>,
     /// The names that matter outside of `environment`.
     pub uses: Vec<Use>,
+    /// What it takes out of the repository.
+    pub asked: Vec<Asked>,
     pub notes: Vec<Finding>,
     pub errors: Vec<Finding>,
 }
 
+/// An image that is built out of the repository. Paths count from its top.
+#[derive(Clone)]
+pub(crate) struct Build {
+    pub context: String,
+    pub dockerfile: String,
+    /// The Dockerfile itself, where the compose file has its text.
+    pub inline: Option<Arc<str>>,
+    pub target: Option<Arc<str>>,
+    pub args: Vec<Variable>,
+}
+
+#[derive(Clone)]
 pub(crate) struct Tmpfs {
     pub path: String,
     pub bytes: Option<i64>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Variable {
     pub name: Arc<str>,
     /// None: the name is handed through, and it has no value.
@@ -110,6 +140,7 @@ impl Variable {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ServiceMount {
     /// The key of the volume, or a folder beside the file (`./data`). None: an anonymous one.
     pub volume: Option<String>,
@@ -126,10 +157,18 @@ impl ServiceMount {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ServiceFile {
     pub path: String,
     pub content: Arc<str>,
     pub mode: Option<u32>,
+}
+
+impl ServiceFile {
+    fn of_the_repository(path: String, file: &RepositoryFile) -> Self {
+        let mode = if file.executable { 0o555 } else { 0o444 };
+        Self { path, content: file.text.as_str().into(), mode: Some(mode) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +178,7 @@ pub(crate) enum Condition {
     Completed,
 }
 
+#[derive(Clone)]
 pub(crate) struct Dependency {
     pub service: Arc<str>,
     pub condition: Condition,
@@ -146,7 +186,7 @@ pub(crate) struct Dependency {
     pub place: Place,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Health {
     /// `CMD …` or `CMD-SHELL …`. None: the image's own.
     pub test: Option<Vec<Arc<str>>>,
@@ -246,11 +286,11 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
     let map = r.map(entry.value, &Path::TOP)?;
     if let Some(profiles) = map.iter().find(|e| &*e.key == "profiles") {
         let path = &Path::TOP.key("profiles");
-        let known = r.texts(profiles.value, path)?;
+        s.profiles = r.texts(profiles.value, path)?.into_iter().map(|(_, profile)| profile).collect();
         let asked = r.value_of("COMPOSE_PROFILES").unwrap_or_else(|| "".into());
         let mut asked = asked.split(',').map(str::trim);
         r.uses.clear();
-        if !known.is_empty() && !asked.any(|a| a == "*" || known.iter().any(|(_, p)| **p == *a)) {
+        if !s.profiles.is_empty() && !asked.any(|a| a == "*" || s.profiles.iter().any(|p| **p == *a)) {
             let message = "It has a profile, so Docker Compose does not start it by itself either";
             r.note(Code::NotStarted, path, profiles.place, message);
             s.start = Start::Profile;
@@ -263,6 +303,7 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
     let mut linked = Vec::new();
     let mut scale = None;
     let mut restarts = entry.place;
+    let mut from_files = Last::new();
     for entry in map {
         let (id, place) = (entry.value, entry.place);
         let path = &Path::TOP.key(&entry.key);
@@ -271,6 +312,7 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
         }
         match &*entry.key {
             "image" => s.image = Some((r.text(id, path)?, place)),
+            "build" if r.beside.is_some() => s.build = build(r, entry, path)?,
             "command" => s.command = command(r, id, path)?,
             "entrypoint" => s.entrypoint = command(r, id, path)?,
             "user" => s.user = filled(r.text(id, path)?),
@@ -283,7 +325,7 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
             "hostname" => s.hostname = filled(r.text(id, path)?),
             "container_name" => container_name(r, id, path, &mut s)?,
             "environment" => s.environment = environment(r, id, path)?,
-            "env_file" => s.env_file = env_file(r, entry, path)?,
+            "env_file" => s.env_file = env_file(r, entry, path, &mut from_files)?,
             "volumes" => volumes(r, id, path, &shared.volumes, &mut s)?,
             "configs" => files(r, id, path, &shared.configs, "/", &mut s)?,
             "secrets" => files(r, id, path, &shared.secrets, "/run/secrets/", &mut s)?,
@@ -310,6 +352,7 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
                 alone(r, entry, path)?;
             }
             "logging" => logging(r, id, path)?,
+            "labels" if r.beside.is_some() => labels(r, entry, path, &mut s)?,
             key if SILENT.contains(&key) || key.starts_with("x-") => {}
             key => {
                 if let Some((code, message)) = not_allowed(key) {
@@ -326,6 +369,10 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
             }
         }
     }
+    let own: HashSet<&str> = s.environment.iter().map(|v| &*v.name).collect();
+    let mut environment: Vec<Variable> = from_files.all.into_iter().filter(|v| !own.contains(&*v.name)).collect();
+    environment.append(&mut s.environment);
+    s.environment = environment;
     if !linked.is_empty() {
         let mut known: HashSet<Arc<str>> = s.depends_on.iter().map(|d| d.service.clone()).collect();
         s.depends_on.extend(linked.into_iter().filter(|l| known.insert(l.service.clone())));
@@ -377,7 +424,20 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
             "It is started again until it ends well, without a limit",
         );
     }
+    if let Some(beside) = r.beside {
+        if let Some(from) = beside.repository.builds.get(&*s.name) {
+            s.is_built = true;
+            as_built(r, map, from, &mut s);
+        }
+        if s.image.as_ref().is_some_and(|(image, _)| is_traefik(image)) {
+            let message =
+                "Oxarium does the work of Traefik: each service with a page has its address and its certificate";
+            r.note(Code::Replaced, &Path::TOP, s.place, message);
+            s.start = Start::None;
+        }
+    }
     s.uses = std::mem::take(&mut r.uses);
+    s.asked = std::mem::take(&mut r.asked);
     s.notes = std::mem::take(&mut r.notes);
     s.errors = std::mem::take(&mut r.errors);
     r.service = None;
@@ -385,12 +445,21 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
 }
 
 impl Service {
+    /// The name in the file by which its image and its disks are known.
+    pub fn known_as(&self) -> &Arc<str> {
+        self.before.as_ref().unwrap_or(&self.name)
+    }
+
     fn new(entry: &Entry) -> Self {
         Self {
             name: entry.key.clone(),
+            before: None,
             place: entry.place,
             start: Start::Yes,
+            profiles: Vec::new(),
             image: None,
+            build: None,
+            is_built: false,
             command: None,
             entrypoint: None,
             user: None,
@@ -409,15 +478,19 @@ impl Service {
             mounts: Vec::new(),
             lost: Vec::new(),
             files: Vec::new(),
+            folders: Vec::new(),
             depends_on: Vec::new(),
             health: None,
             ports: Vec::new(),
             expose: Vec::new(),
+            labelled: None,
+            hosts: Vec::new(),
             cpus: None,
             memory: None,
             reserved: None,
             restart: None,
             uses: Vec::new(),
+            asked: Vec::new(),
             notes: Vec::new(),
             errors: Vec::new(),
         }
@@ -518,35 +591,244 @@ fn environment(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>) -> Result<Vec<Va
     Ok(all.all)
 }
 
-/// The file is not here. Its variables are the app's own values: nearly always it is the `.env` that
-/// Compose fills the rest of the file from.
-fn env_file(r: &mut Reader<'_, '_>, entry: &Entry, path: &Path<'_>) -> Result<bool, Finding> {
-    let one = |r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>| {
-        if let Value::Map(map) = r.tree.value(id) {
-            for entry in map {
-                let path = path.key(&entry.key);
+/// The files with variables of a service. Gives back whether it gets every value of the app as well: a file that is not
+/// here stands for them, and so does the `.env` that Compose fills the rest of the file from.
+fn env_file(
+    r: &mut Reader<'_, '_>,
+    entry: &Entry,
+    path: &Path<'_>,
+    variables: &mut Last<Variable>,
+) -> Result<bool, Finding> {
+    if let Value::Text(_) = r.tree.value(entry.value) {
+        return one_env_file(r, entry.value, path, variables);
+    }
+    let mut all = false;
+    for (n, item) in r.list(entry.value, path)?.iter().enumerate() {
+        all |= one_env_file(r, *item, &path.item(n), variables)?;
+    }
+    Ok(all)
+}
+
+fn one_env_file(
+    r: &mut Reader<'_, '_>,
+    id: Id,
+    path: &Path<'_>,
+    variables: &mut Last<Variable>,
+) -> Result<bool, Finding> {
+    let (mut named, mut required) = (None, true);
+    if let Value::Map(map) = r.tree.value(id) {
+        for entry in map {
+            let path = path.key(&entry.key);
+            match &*entry.key {
+                "path" => named = Some(r.text_apart(entry.value, &path)?),
+                "format" => drop(r.text_apart(entry.value, &path)?),
+                "required" => required = r.yes(entry.value, &path)? != Some(false),
+                _ => return Err(r.unknown(entry, &path)),
+            }
+        }
+    } else {
+        named = Some(r.text_apart(id, path)?);
+    }
+    let place = r.tree.place(id);
+    let message = match (r.beside, named) {
+        (Some(beside), Some((named, uses))) => {
+            r.uses.extend(uses);
+            let Some(at) = beside.repository.path(&named) else {
+                r.error(Code::OutsideRepository, path, place, "This lies outside of the repository");
+                return Ok(false);
+            };
+            let found = beside.files.of_service(&at, beside.settled, r.values);
+            let is_the_general_one = beside.repository.path(".env").as_ref() == Some(&at);
+            r.asked.push(Asked { path: at, target: None, env: true });
+            match found {
+                Some((found, is_example)) => {
+                    found.into_iter().for_each(|one| variables.put(&*one.name.clone(), one));
+                    if !is_example {
+                        return Ok(is_the_general_one);
+                    }
+                    "The repository has an example of this file only. What it shows is a proposal here"
+                }
+                None if required => {
+                    "The repository does not have this file. The service gets every value of the app instead"
+                }
+                None => return Ok(true),
+            }
+        }
+        _ => "This file is not here. The service gets every value of the app instead",
+    };
+    r.note(Code::EnvFile, path, place, message);
+    Ok(true)
+}
+
+/// `build: ./web`, or its long form. What matters only to whoever builds by hand is passed over.
+fn build(r: &mut Reader<'_, '_>, entry: &Entry, path: &Path<'_>) -> Result<Option<Build>, Finding> {
+    let mut context: Arc<str> = ".".into();
+    let (mut dockerfile, mut inline, mut target, mut args) = (None, None, None, Vec::new());
+    match r.tree.value(entry.value) {
+        Value::Null => return Ok(None),
+        Value::Text(_) => context = r.text(entry.value, path)?,
+        _ => {
+            for entry in r.map(entry.value, path)? {
+                let (id, path) = (entry.value, &path.key(&entry.key));
                 match &*entry.key {
-                    "path" | "format" => drop(r.text_apart(entry.value, &path)?),
-                    "required" => drop(r.yes(entry.value, &path)?),
-                    _ => return Err(r.unknown(entry, &path)),
+                    "context" => context = r.text(id, path)?,
+                    "dockerfile" => dockerfile = filled(r.text(id, path)?),
+                    "dockerfile_inline" => inline = filled(r.text(id, path)?),
+                    "target" => target = filled(r.text(id, path)?),
+                    "args" => args = environment(r, id, path)?,
+                    "additional_contexts" | "entitlements" | "privileged" | "secrets" | "ssh" => {
+                        if r.beside.is_some() && r.given(id) {
+                            let message = "A build here gets its folder and its `args` only";
+                            r.error(Code::NotAllowed, path, entry.place, message);
+                        }
+                    }
+                    "cache_from" | "cache_to" | "extra_hosts" | "isolation" | "labels" | "network" | "no_cache"
+                    | "no_cache_filter" | "platforms" | "provenance" | "pull" | "sbom" | "shm_size" | "tags"
+                    | "ulimits" => {}
+                    key if key.starts_with("x-") => {}
+                    _ => return Err(r.unknown(entry, path)),
                 }
             }
-        } else {
-            r.text_apart(id, path)?;
         }
-        let message = "This file is not here. The service gets every value of the app instead";
-        r.note(Code::EnvFile, path, r.tree.place(id), message);
-        Ok(())
+    }
+    let Some(beside) = r.beside else { return Ok(None) };
+    let elsewhere =
+        context.contains("://") || ["git@", "github.com/", "service:"].iter().any(|b| context.starts_with(b));
+    if elsewhere {
+        let message = "Only what is in the repository is built, and this is elsewhere";
+        r.error(Code::OutsideRepository, path, entry.place, message);
+        return Ok(None);
+    }
+    let folder = beside.repository.path(&context);
+    let file =
+        |named: &str| if named.starts_with('/') { None } else { beside.repository.path(&format!("{context}/{named}")) };
+    let (Some(folder), Some(dockerfile)) = (folder, file(dockerfile.as_deref().unwrap_or("Dockerfile"))) else {
+        r.error(Code::OutsideRepository, path, entry.place, "This lies outside of the repository");
+        return Ok(None);
     };
-    if let Value::Text(_) = r.tree.value(entry.value) {
-        one(r, entry.value, path)?;
-        return Ok(true);
+    Ok(Some(Build { context: folder, dockerfile, inline, target, args }))
+}
+
+/// What labels say to Traefik, which finds its way by them: at which port a service has its page, and at which hosts.
+fn labels(r: &mut Reader<'_, '_>, entry: &Entry, path: &Path<'_>, s: &mut Service) -> Result<(), Finding> {
+    let mut one = |name: &str, value: &str| {
+        if name.starts_with("traefik.") && name.ends_with(".loadbalancer.server.port") {
+            s.labelled = s.labelled.or(value.trim().parse().ok());
+        }
+        if name.starts_with("traefik.http.routers.") && name.ends_with(".rule") {
+            s.hosts.extend(own::hosts_of(value));
+        }
+    };
+    if let Value::Map(map) = r.tree.value(entry.value) {
+        for entry in map {
+            if let Some(value) = r.plain(entry.value, &path.key(&entry.key))? {
+                one(&entry.key, &value);
+            }
+        }
+    } else {
+        for (n, item) in r.list(entry.value, path)?.iter().enumerate() {
+            let (text, _) = r.text_apart(*item, &path.item(n))?;
+            if let Some((name, value)) = text.split_once('=') {
+                one(name, value);
+            }
+        }
     }
-    let list = r.list(entry.value, path)?;
-    for (n, item) in list.iter().enumerate() {
-        one(r, *item, &path.item(n))?;
+    if s.labelled.is_none() && s.hosts.is_empty() && r.given(entry.value) {
+        let message = "Labels have no effect. The web address is chosen here, not by a proxy's labels";
+        r.note(Code::NotFollowed, path, entry.place, message);
     }
-    Ok(!list.is_empty())
+    Ok(())
+}
+
+/// The proxy that finds its way by the labels of the others.
+fn is_traefik(image: &str) -> bool {
+    let name = image.split('@').next().unwrap_or_default();
+    let name = name.strip_prefix("docker.io/").unwrap_or(name);
+    let name = name.strip_prefix("library/").unwrap_or(name);
+    name.split(':').next() == Some("traefik")
+}
+
+/// What says that a service runs on the computer of whoever writes it.
+const FOR_DEVELOPING: [&str; 8] = [
+    "APP_ENV",
+    "ASPNETCORE_ENVIRONMENT",
+    "DOTNET_ENVIRONMENT",
+    "FLASK_ENV",
+    "MIX_ENV",
+    "NODE_ENV",
+    "RACK_ENV",
+    "RAILS_ENV",
+];
+
+/// Runs a service as its Dockerfile ends, where the file sets it up for developing.
+fn as_built(r: &mut Reader<'_, '_>, map: &[Entry], from: &FromDockerfile, s: &mut Service) {
+    let place = |key: &str| map.iter().find(|entry| &*entry.key == key).map(|entry| entry.place);
+    if from.not_started {
+        let message = "It only writes into the code that the file mounts, and the images have that in them already";
+        r.note(Code::NotNeeded, &Path::TOP, s.place, message);
+        s.start = Start::None;
+        return;
+    }
+    if let Some(fault) = from.fault {
+        let (code, message) = match fault {
+            Fault::NoDockerfile => (Code::DockerfileMissing, "The repository has no Dockerfile there"),
+            Fault::NoStage => (Code::StageMissing, "The Dockerfile has no stage with the name of `target`"),
+            Fault::NoCode => (
+                Code::CodeMissing,
+                "The Dockerfile copies nothing out of the repository, and nobody's folder is mounted here. With a \
+                 `COPY` in it the image has the code",
+            ),
+        };
+        r.error(code, &Path::TOP.key("build"), place("build").unwrap_or(s.place), message);
+    }
+    if !from.for_developing() {
+        return;
+    }
+    let of_the_dockerfile = [("build.dockerfile", &from.dockerfile), ("build.target", &from.stage)];
+    for (key, instead) in of_the_dockerfile {
+        let Some(instead) = instead else { continue };
+        let what = match (key, instead.as_str()) {
+            (_, "") => "the last stage".to_owned(),
+            ("build.target", name) => format!("the stage `{}`", shown(name)),
+            (_, path) => format!("`{}`", shown(path)),
+        };
+        let message = format!("This is for developing, and here {what} is built in its place");
+        r.note(Code::ForDeveloping, &Path::TOP.key(key), place("build").unwrap_or(s.place), message);
+    }
+    let message = "This is for developing, and here the service runs as it was built";
+    s.environment.retain(|one| {
+        let value = one.value.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let left = FOR_DEVELOPING.contains(&&*one.name) && matches!(&*value, "dev" | "development" | "local");
+        if left {
+            let key = Path::TOP.key("environment");
+            r.note(Code::ForDeveloping, &key.key(&one.name), place("environment").unwrap_or(s.place), message);
+        }
+        !left
+    });
+    if !from.as_built {
+        return;
+    }
+    for key in ["command", "entrypoint"] {
+        if let Some(place) = place(key) {
+            r.note(Code::ForDeveloping, &Path::TOP.key(key), place, message);
+        }
+    }
+    (s.command, s.entrypoint) = (None, None);
+    let ports = from.ports();
+    let Some(first) = ports.first().copied() else { return };
+    // A program for developing listens elsewhere, and a debugger beside it is not there any more.
+    s.ports.retain(|(port, _)| port.protocol == "tcp");
+    if s.ports.iter().any(|(port, _)| ports.contains(&port.container.0)) {
+        s.ports.retain(|(port, _)| ports.contains(&port.container.0));
+    } else {
+        s.ports.truncate(1);
+        s.ports.iter_mut().for_each(|(port, _)| port.container = (first, first));
+    }
+    s.labelled = s.labelled.map(|port| if ports.contains(&port) { port } else { first });
+    let asked = s.health.iter().filter_map(|health| health.test.as_ref()).flatten();
+    if asked.flat_map(|word| own::ports(word)).any(|port| !ports.contains(&port)) {
+        s.health = None;
+    }
 }
 
 fn volumes<'t>(
@@ -557,6 +839,8 @@ fn volumes<'t>(
     s: &mut Service,
 ) -> Result<(), Finding> {
     let mut mounts = Last::new();
+    let from = r.beside.and_then(|beside| beside.repository.builds.get(&*s.name));
+    let left_out = from.map_or(&[][..], |from| &from.left_out[..]);
     for (n, item) in r.list(id, path)?.iter().enumerate() {
         let path = &path.item(n);
         let place = r.tree.place(*item);
@@ -576,13 +860,57 @@ fn volumes<'t>(
         let mut mount = mount;
         let mut source = mount.source.take().unwrap_or_default();
         let folder = source.starts_with('.');
+        if is_left_out(left_out, &source, &mount.target) {
+            // An image without the code is an error that says it all.
+            if from.is_none_or(|from| from.fault.is_none()) {
+                let message = "The image has the code already, and here the service runs as it was built";
+                r.note(Code::ForDeveloping, path, place, message);
+            }
+            continue;
+        }
+        let beside = r.beside.filter(|_| folder);
+        if let Some(beside) = beside {
+            let Some(found) = r.look(beside, (&source, Some(&mount.target)), path, place) else {
+                s.lost.push(mount.target);
+                continue;
+            };
+            let is_there = !matches!(found, Found::Nothing);
+            if is_there && !on_disk(&mount.target) {
+                r.error(Code::NotAllowed, path, place, "Nothing can stand at this path of the container");
+                continue;
+            }
+            match found {
+                Found::File(file) => {
+                    s.files.push(ServiceFile::of_the_repository(mount.target, file));
+                    continue;
+                }
+                Found::Folder(files) if is_for_data(&source) && keeps_data(&source, &mount) => {
+                    let of = |(inside, file): (&str, _)| {
+                        ServiceFile::of_the_repository(format!("{}/{inside}", mount.target), file)
+                    };
+                    s.files.extend(files.into_iter().map(of));
+                }
+                Found::Folder(files) => {
+                    let of = |(inside, file): (&str, _)| ServiceFile::of_the_repository(inside.to_owned(), file);
+                    s.folders.push((mount.target, files.into_iter().map(of).collect()));
+                    continue;
+                }
+                Found::Nothing => {}
+            }
+        }
         if folder {
             source = units::clean(&source);
             // The folder of the file itself has everything that belongs to it.
             let itself = source.split('/').all(|part| matches!(part, "." | ".."));
             if itself || !(mount.folder || keeps_data(&source, &mount)) {
-                let message = "This is not here. Write the text of a file under `configs`, with `content`";
-                r.error(Code::FileNotHere, path, place, message);
+                let (code, message) = match beside {
+                    Some(_) => (Code::FileMissing, "The repository does not have this file"),
+                    None => (
+                        Code::FileNotHere,
+                        "This is not here. Write the text of a file under `configs`, with `content`",
+                    ),
+                };
+                r.error(code, path, place, message);
                 s.lost.push(mount.target);
                 continue;
             }
@@ -591,7 +919,10 @@ fn volumes<'t>(
             }
             // Docker shows such a folder as it is, however empty.
             mount.nocopy = true;
-            let message = "This folder is not here. The app gets a disk in its place, empty at first";
+            let message = match beside {
+                Some(_) => "The app gets a disk for this folder. What the repository has in it is there as well",
+                None => "This folder is not here. The app gets a disk in its place, empty at first",
+            };
             r.note(Code::FolderToDisk, path, place, message);
         } else if units::is_path(&source) {
             of_the_server(r, &source, path, place);
@@ -628,9 +959,31 @@ fn volumes<'t>(
     Ok(())
 }
 
+/// Whether a mount has its place only where a service is set up for developing: the code itself, over what the image
+/// has, and what a build leaves in it.
+fn is_left_out(left_out: &[String], source: &str, target: &str) -> bool {
+    const BUILT: &str = ".cache .next .nuxt .output .svelte-kit .turbo .venv __pycache__ _build build bundle deps dist \
+        node_modules target vendor venv";
+    if source.starts_with('.') {
+        return left_out.iter().any(|folder| folder == target);
+    }
+    let inside = |folder: &String| target.strip_prefix(folder.as_str()).is_some_and(|rest| rest.starts_with('/'));
+    let name = target.rsplit('/').next().unwrap_or_default();
+    left_out.iter().any(inside) && (source.is_empty() || BUILT.split(' ').any(|built| built == name))
+}
+
+/// Whether the name of a folder says that an app keeps its data in it. Whatever else the repository has for a service is
+/// only read.
+pub fn is_for_data(source: &str) -> bool {
+    const DATA: &str = "backup backups cache database db files log logs media state storage tmp upload uploads";
+    let name = source.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    name.ends_with("data") || DATA.split(' ').any(|word| word == name)
+}
+
 /// What a service uses of the shared parts brings its names and what is to be said about it.
 fn used(r: &mut Reader<'_, '_>, shared: &Shared) {
     r.uses.extend(shared.uses.iter().cloned());
+    r.asked.extend(shared.asked.iter().cloned());
     r.notes.extend(shared.notes.iter().cloned());
     r.errors.extend(shared.errors.iter().cloned());
 }
@@ -737,6 +1090,11 @@ fn long_mount(r: &mut Reader<'_, '_>, id: Id, path: &Path<'_>, s: &mut Service) 
         }
         "bind" => match mount.source.as_deref().unwrap_or_default() {
             source if source.starts_with('.') => Ok(Some(mount)),
+            // Here a path needs no dot to be one.
+            source if r.beside.is_some() && !source.is_empty() && !units::is_path(source) => {
+                mount.source = Some(format!("./{source}"));
+                Ok(Some(mount))
+            }
             source => {
                 of_the_server(r, source, path, place);
                 s.lost.push(mount.target);
