@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::compute::config::ServiceConfig;
 use crate::compute::model::{CreateCommandRequest, MAX_NAMES, MAX_WORDS, ServiceCommand, StartTerminal};
 use crate::compute::{controller, ensure_enabled, exec, spec};
-use crate::domain::{ApprovalAction, EnvironmentKind, ServiceKind};
+use crate::domain::{ApprovalAction, CommandKind, EnvironmentKind, ServiceKind};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::fleet::{EXEC_SINCE, agent_knows};
@@ -21,7 +21,7 @@ use crate::http::inflight::Slot;
 use crate::policy::{Access, Action};
 use crate::principal::Caller;
 use crate::repo::audit::Resource;
-use crate::repo::commands::{CommandRow, NewCommand, Params, Target};
+use crate::repo::commands::{CommandRow, NewCommand, Params, Place, START_S, Target};
 use crate::repo::compute::{EnvRow, RuntimeRow};
 use crate::repo::{self};
 use crate::service::AuditCtx;
@@ -34,8 +34,8 @@ use crate::validation::{Validator, is_variable_key, parse_uuid};
 const COMMAND_MAX_BYTES: usize = 8 * 1024;
 /// All values of `env` together: as much as one variable may have.
 const ENV_MAX_BYTES: usize = 32 * 1024;
-const STDIN_MAX_BYTES: usize = 64 * 1024;
-const TIMEOUT_S: RangeInclusive<i64> = 1..=3600;
+pub(super) const STDIN_MAX_BYTES: usize = 64 * 1024;
+pub(super) const TIMEOUT_S: RangeInclusive<i64> = 1..=3600;
 pub(super) const WAIT_S: RangeInclusive<i64> = 0..=25;
 /// Processes at once, in one instance and on one server: half of the server's places are one workspace's at most.
 const PER_INSTANCE: i64 = 8;
@@ -97,7 +97,7 @@ impl Asked {
         let instance_id = instance(&mut v, request.instance_id.as_deref());
         v.finish()?;
         let timeout_s = Some(i32::try_from(timeout_s).map_err(AppError::internal)?);
-        let params = Params { command: Some(command), timeout_s, terminal: None };
+        let params = Params { command: Some(command), timeout_s, ..Params::default() };
         let wait = Duration::from_secs(wait_s.unsigned_abs());
         Ok((Self { params, env, stdin: request.stdin, instance_id }, wait))
     }
@@ -115,7 +115,7 @@ impl Asked {
         }
         let instance_id = instance(&mut v, start.instance_id.as_deref());
         v.finish()?;
-        let params = Params { command: start.command, timeout_s: None, terminal: start.terminal };
+        let params = Params { command: start.command, terminal: start.terminal, ..Params::default() };
         Ok(Self { params, env, stdin: None, instance_id })
     }
 
@@ -157,7 +157,7 @@ pub(super) fn whole(v: &mut Validator, field: &str, given: Option<i64>, may: Ran
     number
 }
 
-fn wrong_with(command: &[String]) -> Option<&'static str> {
+pub(super) fn wrong_with(command: &[String]) -> Option<&'static str> {
     let program = command.first().map(String::as_str);
     match program {
         None => Some("required"),
@@ -267,6 +267,7 @@ pub(super) struct Going<'a> {
 pub(super) async fn send(state: &AppState, going: Going<'_>) -> AppResult<CommandRow> {
     let Going { id, audit, env, rt, target, asked, approval, console_id } = going;
     let secret = exec::seal(state, id, &asked.env, asked.stdin.as_deref())?;
+    let params = serde_json::to_value(&asked.params).map_err(AppError::internal)?;
     let mut tx = state.db.begin().await?;
     if let Some((approval, mac)) = &approval {
         let (action, of) = (ApprovalAction::ServiceExec, rt.service_id);
@@ -287,17 +288,19 @@ pub(super) async fn send(state: &AppState, going: Going<'_>) -> AppResult<Comman
     }
     let new = NewCommand {
         id,
+        kind: CommandKind::Exec,
         workspace_id: env.workspace_id,
         project_id: env.project_id,
         environment_id: env.id,
-        service_id: rt.service_id,
-        instance_id: target.id,
+        place: Place::Service { id: rt.service_id, instance_id: target.id },
         node_id: target.node_id,
-        by: &audit.actor,
+        by: Some(&audit.actor),
+        by_name: &audit.actor.name,
         approval_id: approval.map(|(id, _)| id),
         console_id,
-        params: &asked.params,
+        params: &params,
         secret: &secret,
+        start_s: START_S,
     };
     let command = repo::commands::insert(&mut *tx, &new).await?;
     let mut said = json!({
@@ -386,7 +389,7 @@ pub async fn run(
         }
         return Err(refusal);
     }
-    Ok(Outcome::Applied(view(command)))
+    Ok(Outcome::Applied(view(service_id, command)))
 }
 
 /// What the caller hears when a server has not taken a command, if there is more to say than that it has not started.
@@ -413,7 +416,7 @@ pub async fn get(
     admit(caller, &env, &access)?;
     ensure_enabled(state)?;
     let command = exec::look(state, command_id).await?;
-    let command = command.filter(|c| c.environment_id == env.id && c.service_id == service_id);
+    let command = command.filter(|c| c.environment_id == env.id && c.service_id == Some(service_id));
     let command = command.ok_or_else(AppError::not_found)?;
     if !command.is_by(&caller.actor()) {
         if caller.principal.is_token() {
@@ -422,15 +425,15 @@ pub async fn get(
         access.require_in_project(Action::CommandRunProduction, env.project_id)?;
     }
     if wait.is_zero() || command.ended_at.is_some() {
-        return Ok(view(command));
+        return Ok(view(service_id, command));
     }
-    Ok(view(exec::ended(state, command, until, slot).await))
+    Ok(view(service_id, exec::ended(state, command, until, slot).await))
 }
 
-fn view(c: CommandRow) -> ServiceCommand {
+fn view(service_id: Uuid, c: CommandRow) -> ServiceCommand {
     ServiceCommand {
         id: c.id,
-        service_id: c.service_id,
+        service_id,
         instance_id: Some(c.instance_id),
         command: c.params.0.command.unwrap_or_default(),
         state: c.state,
@@ -447,7 +450,7 @@ fn view(c: CommandRow) -> ServiceCommand {
 
 /// What a program has printed, as text. Where the beginning is missing the cut may be within a character: the rest of
 /// that one is left out.
-fn printed(bytes: &[u8], cut: bool) -> String {
+pub(super) fn printed(bytes: &[u8], cut: bool) -> String {
     let rest = if cut { bytes.iter().take(3).take_while(|b| **b & 0xc0 == 0x80).count() } else { 0 };
     String::from_utf8_lossy(&bytes[rest..]).into_owned()
 }

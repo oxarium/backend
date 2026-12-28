@@ -58,6 +58,7 @@ pub mod project_passkeys;
 pub mod projects;
 pub mod registry;
 pub mod repository;
+pub mod sandbox_commands;
 pub mod sandboxes;
 pub mod service_metrics;
 pub mod settings;
