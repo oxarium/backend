@@ -119,18 +119,10 @@ impl Budget {
         if n > self.per_project {
             return None;
         }
-        let n32 = u32::try_from(n).ok()?;
-        let now = || {
-            let own = match project {
-                Some(p) => Some(p.clone().try_acquire_many_owned(n32).ok()?),
-                None => None,
-            };
-            let total = self.total.clone().try_acquire_many_owned(n32).ok()?;
-            Some(Charge { total: Some(total), own })
-        };
-        if let Some(charge) = now() {
+        if let Some(charge) = self.now(project, n) {
             return Some(charge);
         }
+        let n32 = u32::try_from(n).ok()?;
         let _place = self.waiting.try_acquire_many(u32::try_from(holds.max(WAITER)).ok()?).ok()?;
         let wait = async {
             // The project's share first: one project's waiters never hold the whole budget.
@@ -142,6 +134,17 @@ impl Budget {
             Some(Charge { total: Some(total), own })
         };
         tokio::time::timeout_at(until, wait).await.ok().flatten()
+    }
+
+    /// The same without waiting: `None` when they are not free now.
+    pub fn now(&self, project: Option<&Arc<Semaphore>>, n: usize) -> Option<Charge> {
+        let n = u32::try_from(n).ok()?;
+        let own = match project {
+            Some(p) => Some(p.clone().try_acquire_many_owned(n).ok()?),
+            None => None,
+        };
+        let total = self.total.clone().try_acquire_many_owned(n).ok()?;
+        Some(Charge { total: Some(total), own })
     }
 }
 
@@ -628,6 +631,11 @@ impl<S: AsyncRead> Timed<S> {
     pub fn new(inner: S, after: Duration, heads: Arc<Semaphore>) -> Self {
         let ledger = Arc::new(Ledger::default());
         Self { inner: inner.take(READ as u64), after, stuck: None, ledger, read: 0, heads, waits: None }
+    }
+
+    /// The stream itself, once the connection is no HTTP any more.
+    pub fn into_inner(self) -> S {
+        self.inner.into_inner()
     }
 
     /// The connection's ledger: each of its requests begins there ([`Ledger::begins`]).
