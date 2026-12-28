@@ -14,6 +14,7 @@ use data_encoding::BASE64;
 use crate::fleet::ipam::Ipv4Cidr;
 use crate::netutil::IpNet;
 use crate::objects::keys::{BUCKET, CONTROL_ID, Root};
+use crate::sandboxes::numbers::CEILING_MB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogFormat {
@@ -1476,9 +1477,10 @@ fn parse_compute(get: &impl Fn(&str) -> Option<String>, errors: &mut Vec<String>
         build_rate_per_hour: parse_num(get("BUILD_RATE_PER_HOUR"), 10, 1..=10000, "BUILD_RATE_PER_HOUR", errors),
         sandbox_image,
         sandboxes_memory_mb: get("SANDBOXES_MEMORY_MB").filter(|v| !v.trim().is_empty()).map(|v| {
-            let mb = parse_num(Some(v), 0, 0..=1_048_576, "SANDBOXES_MEMORY_MB", errors);
-            if (1..128).contains(&mb) {
-                errors.push("SANDBOXES_MEMORY_MB must be 0, for no sandboxes, or at least 128".into());
+            let mb = parse_num(Some(v), 0, 0..=*CEILING_MB.end(), "SANDBOXES_MEMORY_MB", errors);
+            if (1..*CEILING_MB.start()).contains(&mb) {
+                let least = CEILING_MB.start();
+                errors.push(format!("SANDBOXES_MEMORY_MB must be 0, for no sandboxes, or at least {least}"));
             }
             mb
         }),

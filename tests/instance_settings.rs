@@ -99,7 +99,7 @@ async fn operators_only_and_people_only() {
     let r = app.call(Method::GET, "/v1/instance/settings", &owner.auth, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let groups: Vec<&str> = r.body["data"].as_array().unwrap().iter().map(|g| g["group"].as_str().unwrap()).collect();
-    assert_eq!(groups, ["smtp", "storage", "oauth", "telegram", "analytics"]);
+    assert_eq!(groups, ["smtp", "storage", "oauth", "telegram", "analytics", "sandboxes"]);
     let r = app.call(Method::GET, "/v1/instance/settings/nope", &owner.auth, None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
@@ -269,6 +269,46 @@ async fn a_group_of_a_newer_version_is_left_alone() {
     assert_eq!(next_start(&app).await.telegram.as_ref().map(|bot| bot.username.as_str()), Some(BOT));
     let r = app.call(Method::GET, "/v1/instance/settings", &owner.auth, None).await;
     assert_eq!((r.status, r.body["data"].as_array().unwrap().len()), (StatusCode::OK, Group::ALL.len()), "{}", r.text);
+}
+
+/// What all sandboxes of a server may have together is a number: its bounds are all that there is to check.
+#[tokio::test]
+async fn the_sandboxes_of_a_server_get_a_number() {
+    const SANDBOXES: &str = "/v1/instance/settings/sandboxes";
+    let (_bot, host) = bot().await;
+    let app = spawn(&host, &[]).await;
+    let owner = app.setup_owner().await;
+    let r = app.call(Method::GET, SANDBOXES, &owner.auth, None).await;
+    assert_eq!((&r.body["source"], &r.body["values"]), (&json!("unset"), &json!({ "memory_mb": null })), "{}", r.text);
+    for wrong in [json!(127), json!(-1), json!(512.5), json!(1_048_577), json!("512"), json!(true)] {
+        let r = app.call(Method::PUT, SANDBOXES, &owner.auth, Some(json!({ "memory_mb": wrong }))).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{wrong}: {}",
+            r.text
+        );
+        assert_eq!(r.body["errors"][0]["field"], "memory_mb", "{wrong}: {}", r.text);
+    }
+    assert!(!app.state.restart_requested(), "nothing was changed");
+
+    for mb in [0, 128, 1_048_576] {
+        let r = app.call(Method::PUT, SANDBOXES, &owner.auth, Some(json!({ "memory_mb": mb }))).await;
+        assert_eq!((r.status, &r.body["values"]["memory_mb"]), (StatusCode::OK, &json!(mb)), "{}", r.text);
+        assert_eq!(next_start(&app).await.compute.sandboxes_memory_mb, Some(mb));
+    }
+    assert!(app.state.restart_requested());
+    // Without a word they have a part of the server again.
+    app.call(Method::PUT, SANDBOXES, &owner.auth, Some(json!({ "memory_mb": null }))).await.ok();
+    assert_eq!(next_start(&app).await.compute.sandboxes_memory_mb, None);
+
+    let app = spawn(&host, &[("SANDBOXES_MEMORY_MB", "256")]).await;
+    let owner = app.setup_owner().await;
+    let r = app.call(Method::GET, SANDBOXES, &owner.auth, None).await;
+    let shown = (&r.body["source"], &r.body["values"]["memory_mb"]);
+    assert_eq!(shown, (&json!("environment"), &json!(256)), "{}", r.text);
+    let r = app.call(Method::PUT, SANDBOXES, &owner.auth, Some(json!({ "memory_mb": 0 }))).await;
+    assert_eq!((r.status, r.code()), (StatusCode::CONFLICT, "set_in_environment"), "{}", r.text);
 }
 
 /// Backups on the server's own disk are nobody's setting: the group says where they are and for how
