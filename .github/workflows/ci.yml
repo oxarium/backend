@@ -365,7 +365,8 @@ jobs:
           mkdir "$RUNNER_TEMP/realtime"
           node data/conformance/realtime/keys.mjs "$RUNNER_TEMP/realtime"
           echo '127.0.0.1 bench.local realtime-dev.localhost' | sudo tee -a /etc/hosts
-      # It tells of who is there every 100 ms instead of every 1.5 s, does not wait before it says no, and lets all come at once.
+      # It tells of who is there every 100 ms instead of every 1.5 s, does not wait before it says no or takes another token, and
+      # lets all come at once.
       - name: Supabase's server
         run: |
           docker network create supabase
@@ -384,28 +385,33 @@ jobs:
             -e API_JWT_JWKS="$(cat "$RUNNER_TEMP/realtime/jwks.json")" \
             -e SECRET_KEY_BASE="$(openssl rand -hex 32)" -e RELEASE_COOKIE="$(openssl rand -hex 28)" \
             -e ERL_AFLAGS='-proto_dist inet_tcp' -e GEN_RPC_SOCKET_IP=127.0.0.1 -e CLUSTER_STRATEGIES= \
-            -e PRESENCE_BROADCAST_PERIOD_IN_MS=100 -e CLIENT_PRESENCE_MAX_CALLS=100 \
+            -e PRESENCE_BROADCAST_PERIOD_IN_MS=100 -e CLIENT_PRESENCE_MAX_CALLS=100 -e ACCESS_TOKEN_THROTTLE_MS=0 \
             -e TENANT_MAX_EVENTS_PER_SECOND=10000 -e TENANT_MAX_JOINS_PER_SECOND=1000 -e TENANT_MAX_BYTES_PER_SECOND=100000000 \
             -e CHANNEL_ERROR_BACKOFF_MS=1 -e CONNECT_ERROR_BACKOFF_MS=1 "$REALTIME_IMAGE"
       - name: Build oxa-data
         working-directory: data
         run: cargo build --locked --example direct
-      # This service finds in the database what the agent makes there.
+      # This service finds in the database what the agent makes there. Supabase's server has made its own when it answers.
       - name: The same tables in both databases
         run: |
           ours=postgres://postgres@127.0.0.1:5432/postgres
           theirs=postgres://supabase_admin:postgres@127.0.0.1:5433/postgres
-          psql -qXv ON_ERROR_STOP=1 -d "$ours" -f data/tests/platform.sql -f data/tests/agent.sql -f data/tests/changes.sql
+          psql -qXv ON_ERROR_STOP=1 -d "$ours" -f data/tests/platform.sql -f data/tests/agent.sql -f data/tests/changes.sql \
+            -f data/tests/messages.sql
+          for _ in $(seq 1 90); do
+            curl -fs -o /dev/null http://127.0.0.1:4000/healthcheck && break
+            sleep 1
+          done
           for database in "$ours" "$theirs"; do
-            psql -qXv ON_ERROR_STOP=1 -d "$database" -f data/conformance/realtime/tables.sql
+            psql -qXv ON_ERROR_STOP=1 -d "$database" -f data/conformance/realtime/tables.sql \
+              -f data/conformance/realtime/policies.sql
           done
       - name: The same clients to both
         run: |
-          OXA_DIRECT_JWKS="$RUNNER_TEMP/realtime/jwks.json" \
+          OXA_DIRECT_JWKS="$RUNNER_TEMP/realtime/jwks.json" OXA_DIRECT_SECRET=oxs_bench \
             data/target/debug/examples/direct 127.0.0.1:5432 postgres 127.0.0.1:8080 4 public &
           for _ in $(seq 1 90); do
-            curl -fs -o /dev/null http://127.0.0.1:4000/healthcheck &&
-              curl -fs -o /dev/null http://127.0.0.1:8080/healthz && break
+            curl -fs -o /dev/null http://127.0.0.1:8080/healthz && break
             sleep 1
           done
           node data/conformance/realtime/compare.mjs "$RUNNER_TEMP/realtime"

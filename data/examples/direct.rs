@@ -4,7 +4,7 @@
 //! `direct <postgres host:port> <login> <listen addr> <pool> <schema> [projects]`; requests need
 //! `Host: bench.local` and `apikey: bench`. With `projects` N above 1 there are N projects, the
 //! k-th (1 to N) on `Host: benchk.local` with `apikey: benchk`, reading the database `benchk`. The file that
-//! `OXA_DIRECT_JWKS` names has the keys of access tokens.
+//! `OXA_DIRECT_JWKS` names has the keys of access tokens, and `OXA_DIRECT_SECRET` is a secret key, if there is to be one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
@@ -102,13 +102,17 @@ async fn serve(pg: String, login: String, listen: SocketAddr, pool: usize, schem
     let jwks = std::env::var_os("OXA_DIRECT_JWKS").map(|file| std::fs::read(file).unwrap());
     let jwks =
         jwks.map_or(json!([]), |jwks| serde_json::from_slice::<serde_json::Value>(&jwks).unwrap()["keys"].take());
+    let secrets = std::env::var("OXA_DIRECT_SECRET").map_or(json!([]), |secret| {
+        let hash = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
+        json!([{ "sha256": data_encoding::HEXLOWER.encode(hash.as_ref()), "expires_at": null }])
+    });
     let databases: Vec<serde_json::Value> = names
         .iter()
         .map(|name| {
             json!({
                 "ref": name, "project_id": format!("p-{name}"), "environment_id": format!("e-{name}"),
                 "host": format!("{name}.local"), "path": "",
-                "issuer": format!("https://{name}.local/auth/v1"), "publishable_key": name, "secret_keys": [],
+                "issuer": format!("https://{name}.local/auth/v1"), "publishable_key": name, "secret_keys": secrets,
                 "jwks": jwks,
                 "settings": { "schemas": [&schema], "max_rows": 1000, "anon_exact_count": true, "realtime": true },
                 "memory_bytes": 1_073_741_824u64

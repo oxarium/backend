@@ -2,7 +2,7 @@
 // node compare.mjs <dir with servers.json> [only these checks…]
 //
 // What `realtime-js` and plain sockets are told, step for step, has to be the same, also of what changes in the tables of
-// tables.sql, which both have. A difference that is known stands in
+// tables.sql, and in the private channels of policies.sql, which both have. A difference that is known stands in
 // known-differences.json with both sides and its reason; one that is not listed fails the run, and so does an entry that
 // no difference needs any more.
 
@@ -150,6 +150,31 @@ class Run {
 		await this.changes('nothing');
 	}
 
+	/** What everybody hears of what these send to channels. */
+	async messages(name, ...all) {
+		await this.step(name, async () => {
+			const id = (this.server.steps = (this.server.steps ?? 0) + 1);
+			const told = this.#until(WATCHER, ({ event, payload }) => event === 'done' && payload.step === id);
+			await this.sql(...all, `SELECT realtime.send('{"step": ${id}}', 'done', 'watched', false)`);
+			await told;
+			return null;
+		});
+	}
+
+	/** Has somebody hear of the last message of each step. */
+	async receives() {
+		const [until, watcher] = [Date.now() + FIRST_MS, await this.socket(WATCHER)];
+		await watcher.say(['1', '1', 'realtime:watched', 'phx_join', { config: {} }]);
+		let heard = false;
+		const told = this.#until(WATCHER, ({ event }) => event === 'ready').then(() => (heard = true));
+		while (!heard) {
+			if (Date.now() > until) throw new Error('nobody hears of a message');
+			await this.sql("SELECT realtime.send('{}', 'ready', 'watched', false)");
+			await Promise.race([told, sleep(500)]);
+		}
+		await this.messages('nothing');
+	}
+
 	/** Until somebody hears whether they are told of changes. */
 	said(name) {
 		return this.#until(name, (message) => (message[3] ?? message.event) === 'system' || message[4]?.status === 'error');
@@ -254,6 +279,18 @@ function body(pieces) {
 /** Until the client says how it went. */
 const joined = (channel) => new Promise((resolve) => channel.subscribe((status, error) => resolve([status, error?.message ?? null])));
 const broadcast = (event, payload) => ({ type: 'broadcast', event, payload });
+const moved = (x) => broadcast('moved', { x });
+/** What somebody joins a private channel with. */
+const closed = (access_token, more) => ({
+	config: { private: true, broadcast: { ack: true }, ...more },
+	...(access_token && { access_token })
+});
+/** Whoever says something in a channel, as a step. */
+function talk(run) {
+	let ref = 0;
+	return (step, socket, topic, event, payload) =>
+		run.step(step, () => socket.say(['1', String(++ref), `realtime:${topic}`, event, payload]));
+}
 
 /** What somebody wants to hear of a table. */
 const of = (table, more) => ({ event: '*', schema: 'public', table, ...more });
@@ -457,6 +494,183 @@ const CHECKS = {
 		await say('bytes', '/room/events/drawn', new Uint8Array([1, 0, 255]), { 'content-type': 'application/octet-stream' });
 		await say('another kind', '/room/events/moved', 'text', { 'content-type': 'text/plain' });
 		await say('private by its address', '/room/events/moved?private=true', { x: 3 });
+	},
+
+	async 'private channels'(run) {
+		const { user, other } = run.server.tokens;
+		const [one, two, visitor, open] = await Promise.all(['one', 'two', 'visitor', 'open'].map((name) => run.socket(name)));
+		const server = await run.socket('server', { apikey: run.server.secret });
+		const say = talk(run);
+		await say('one who may do everything', one, 'hall', 'phx_join', closed(user));
+		await say('one who may hear', two, 'hall', 'phx_join', closed(other));
+		await say('a visitor', visitor, 'hall', 'phx_join', closed());
+		await say('a visitor where everybody hears', visitor, 'square', 'phx_join', closed());
+		await say('the server', server, 'hall', 'phx_join', closed());
+		await say('the public one of that name', open, 'hall', 'phx_join', { config: { broadcast: { self: true } } });
+		await say('a message', one, 'hall', 'broadcast', moved(1));
+		await say('one of somebody who may not', two, 'hall', 'broadcast', moved(2));
+		await say('another one', two, 'hall', 'broadcast', moved(3));
+		await say('one of the server', server, 'hall', 'broadcast', moved(4));
+		await say('one of a visitor', visitor, 'square', 'broadcast', moved(5));
+		await say('one in the public one', open, 'hall', 'broadcast', moved(6));
+		await say('leaves', one, 'hall', 'phx_leave', {});
+		await say('and hears nothing', server, 'hall', 'broadcast', moved(7));
+		await say('comes again without waiting for answers', one, 'hall', 'phx_join', closed(user, { broadcast: {} }));
+		await say('a message without an answer', one, 'hall', 'broadcast', moved(8));
+		await say('to a room without an answer', two, 'square', 'phx_join', closed(other, { broadcast: {} }));
+		await say('one that may not, without an answer', two, 'square', 'broadcast', moved(9));
+		await say('a room without a policy', one, 'nowhere', 'phx_join', closed(user));
+		await say('a policy that fails', one, 'broken', 'phx_join', closed(user));
+		await say('only who is there may be seen', one, 'desk', 'phx_join', closed(user));
+	},
+
+	async 'who is there in private channels'(run) {
+		const { user, other } = run.server.tokens;
+		const [one, two, late, server] = await Promise.all(['one', 'two', 'late', 'server'].map((name) =>
+			run.socket(name, name === 'server' ? { apikey: run.server.secret } : {})));
+		const say = talk(run);
+		const sees = (key) => ({ presence: { enabled: true, key } });
+		const track = (at) => ({ type: 'presence', event: 'track', payload: { at } });
+		await say('one joins', one, 'hall', 'phx_join', closed(user, sees('one')));
+		await say('one who may only hear', two, 'hall', 'phx_join', closed(other, sees('two')));
+		await say('one is there', one, 'hall', 'presence', track(1));
+		await say('one who may not be', two, 'hall', 'presence', track(2));
+		await say('nor again', two, 'hall', 'presence', track(3));
+		await say('and is not', two, 'hall', 'presence', { type: 'presence', event: 'untrack' });
+		await say('one who has not asked for it', late, 'hall', 'phx_join', closed(user, { presence: { key: 'late' } }));
+		await say('is there', late, 'hall', 'presence', track(4));
+		await say('the server watches', server, 'hall', 'phx_join', closed(null, sees('server')));
+		await say('the server is there', server, 'hall', 'presence', track(5));
+		await say('one is not there any more', one, 'hall', 'presence', { type: 'presence', event: 'untrack' });
+		await say('a room without messages', two, 'desk', 'phx_join', closed(other, sees('two')));
+		await say('in which one is', one, 'desk', 'phx_join', closed(user, sees('one')));
+		await say('and says so', one, 'desk', 'presence', track(6));
+		await say('and says something', one, 'desk', 'broadcast', moved(1));
+		await say('the other may not be there', two, 'desk', 'presence', track(7));
+		await say('nor in the public one of that name', late, 'desk', 'phx_join', { config: sees('late') });
+	},
+
+	async 'another token in a private channel'(run) {
+		const { user, other, expired } = run.server.tokens;
+		const socket = await run.socket('socket');
+		const say = talk(run);
+		const token = (step, topic, access_token) => say(step, socket, topic, 'access_token', { access_token });
+		const sees = { presence: { enabled: true, key: 'me' } };
+		await say('joins', socket, 'hall', 'phx_join', closed(user));
+		await say('a message', socket, 'hall', 'broadcast', moved(1));
+		await token('of one who may only hear', 'hall', other);
+		await say('a message after it', socket, 'hall', 'broadcast', moved(2));
+		await token('the same again', 'hall', other);
+		await token('the first one', 'hall', user);
+		await say('a message again', socket, 'hall', 'broadcast', moved(3));
+		await token('none', 'hall', null);
+		await say('it is still there', socket, 'hall', 'broadcast', moved(4));
+		await token('the key', 'hall', run.server.key);
+		await say('joins again', socket, 'hall', 'phx_join', closed(user, sees));
+		await token('of one who may not see who is there', 'hall', other);
+		await say('joins as the other one', socket, 'hall', 'phx_join', closed(other, sees));
+		await token('of one who may see who is there', 'hall', user);
+		await token('an old one', 'hall', expired);
+		await say('joins their own', socket, 'own', 'phx_join', closed(user));
+		await token('of somebody else', 'own', other);
+	},
+
+	async 'private messages over HTTP'(run) {
+		const { user, other } = run.server.tokens;
+		const [one, open] = [await run.socket('one'), await run.socket('open')];
+		const say = talk(run);
+		await say('one joins', one, 'hall', 'phx_join', closed(user));
+		await say('the public one of that name', open, 'hall', 'phx_join', { config: {} });
+		const of = (token) => ({ authorization: `Bearer ${token}` });
+		const people = { visitor: {}, one: of(user), 'one who may not': of(other), server: { apikey: run.server.secret } };
+		const message = (x, more) => ({ topic: 'hall', event: 'moved', payload: { x }, private: true, ...more });
+		for (const [name, headers] of Object.entries(people)) {
+			const messages = [message(1), message(2, { private: false }), message(3), message(4, { topic: 'nowhere' })];
+			await run.step(`several of ${name}`, () => run.post('', { messages }, headers));
+			await run.step(`one of ${name}`, () => run.post('/hall/events/moved?private=true', { x: 5 }, headers));
+		}
+		await run.step('to a policy that fails', () => run.post('/broken/events/moved?private=true', { x: 6 }, people.one));
+		await run.step('several to a policy that fails', () => run.post('', { messages: [message(7, { topic: 'broken' })] }, people.one));
+	},
+
+	async 'messages from the database'(run) {
+		const { user } = run.server.tokens;
+		await run.receives();
+		const [two, one, open] = [await run.socket('two'), await run.socket('one', { vsn: '1.0.0' }), await run.socket('open')];
+		const say = talk(run);
+		await say('two joins', two, 'hall', 'phx_join', closed(user));
+		const older = { topic: 'realtime:hall', event: 'phx_join', payload: closed(user), ref: '1', join_ref: '1' };
+		await run.step('one joins', () => one.say(older));
+		await say('the public one of that name', open, 'hall', 'phx_join', { config: {} });
+		const send = (step, payload, more = "'moved', 'hall'") => run.messages(step, `SELECT realtime.send(${payload}, ${more})`);
+		await send('an object', `'{"x": 1, "y": {"é": [1.50, null]}}'`);
+		await send('an object with an id', `'{"id": 7}'`);
+		await send('a list', `'[1, "a"]'`);
+		await send('a text', `'"é \\"x\\""'`);
+		await send('a number', `'1.50'`);
+		await send('null', `'null'`);
+		await send('nothing', 'NULL');
+		await send('to the public one', `'{"x": 2}'`, "'moved', 'hall', false");
+		await send('to neither', `'{"x": 3}'`, "'moved', 'hall', NULL");
+		await send('an odd name', `'{"x": 4}'`, `'é "x" y', 'hall'`);
+		await send('without a name', `'{"x": 5}'`, "'', 'hall'");
+		await send('with no name', `'{"x": 6}'`, "NULL, 'hall'");
+		await send('without a topic', `'{"x": 7}'`, "'moved', NULL");
+		await run.messages('three at once', "SELECT realtime.send(jsonb_build_object('x', n), 'moved', 'hall') FROM generate_series(1, 3) n");
+		await run.messages('one that is taken back', `BEGIN; SELECT realtime.send('{"x": 8}', 'moved', 'hall'); ROLLBACK`);
+		await run.messages('bytes', "SELECT realtime.send_binary('\\x009fff', 'drawn', 'hall')");
+		await run.messages('no bytes', "SELECT realtime.send_binary('', 'drawn', 'hall')");
+		await run.messages('bytes to the public one', "SELECT realtime.send_binary('\\x01', 'drawn', 'hall', false)");
+		const insert = (step, columns, values) => {
+			const into = `INSERT INTO realtime.messages (topic, extension, ${columns})`;
+			return run.messages(step, `${into} VALUES ('hall', 'broadcast', ${values})`);
+		};
+		await insert('a row', 'event, payload, private', `'moved', '{"x": 9}', true`);
+		await insert('a row that says less', 'event, payload', `'moved', '{"x": 10}'`);
+		await insert('a row without an event', 'payload, private', `'{"x": 11}', true`);
+		await insert('a row without a payload', 'event, private', "'moved', true");
+		await insert('a row that is not sent', 'event, payload, private, skip_broadcast', `'moved', '{"x": 13}', true, true`);
+		await send('a long one', "jsonb_build_object('x', repeat('x', 200000))");
+		await send('a longer one', "jsonb_build_object('x', repeat('x', 300000))");
+		const letter = "1, 'hall', 'é \"x\"', '2026-12-28T01:02:03.5Z', '{a,NULL}'";
+		await run.messages('a row that comes', `INSERT INTO letters VALUES (${letter})`);
+		await run.messages('a row that changes', 'UPDATE letters SET title = NULL');
+		await run.messages('a row that goes', 'DELETE FROM letters');
+		const refused = (step, sql) => run.step(step, () => run.sql(sql).catch(({ stderr }) => stderr.match(/constraint .*|function .*/)[0]));
+		const both = "(topic, extension, event, payload, binary_payload) VALUES ('hall', 'broadcast', 'moved', '1', '\\x01')";
+		await refused('a row with both payloads', `INSERT INTO realtime.messages ${both}`);
+		const none = "'INSERT', 'letters', 'public', NULL::letters, NULL::letters, 'STATEMENT'";
+		await refused('not for a statement', `SELECT realtime.broadcast_changes('hall', 'e', ${none})`);
+		await say('the last ones once more', two, 'hall', 'phx_join', closed(user, { broadcast: { replay: { since: 0, limit: 2 } } }));
+		await run.step('they go', async () => [one, two, open].map((socket) => socket.leave()) && null);
+		await run.messages('to nobody', `SELECT realtime.send('{"x": 14}', 'moved', 'hall')`);
+	},
+
+	async 'the app in a private channel'(run) {
+		const { user, other } = run.server.tokens;
+		await run.receives();
+		const [ayu, budi] = [run.client('ayu'), run.client('budi', { vsn: '1.0.0' })];
+		const given = [];
+		const config = { private: true, broadcast: { ack: true } };
+		const [a, b] = [ayu, budi].map((client) => client.channel('hall', { config }));
+		b.on('broadcast', { event: '*' }, (message) => given.push(message));
+		await run.step('they sign in', () => Promise.all([ayu.setAuth(user), budi.setAuth(other)]) && null);
+		await run.step('one joins', () => joined(a));
+		await run.step('another joins', () => joined(b));
+		await run.step('a message', () => a.send(moved(1)));
+		await run.step('bytes', () => a.send(broadcast('drawn', new Uint8Array([0, 159, 146]).buffer)));
+		await run.step('of one who may not', () => b.send(moved(2)));
+		await run.step('over HTTP', () => a.httpSend('moved', { x: 3 }));
+		await run.step('over HTTP of one who may not', () => b.httpSend('moved', { x: 4 }).catch(String));
+		await run.messages('from the database', `SELECT realtime.send('{"x": 5}', 'moved', 'hall')`);
+		await run.step('what they are given', async () => given.splice(0));
+		await run.step('one who may not join', async () => {
+			const refused = await joined(budi.channel('own', { config }));
+			budi.disconnect();
+			return refused;
+		});
+		await run.step('one signs out', () => ayu.setAuth(run.server.key));
+		await run.step('and goes', async () => ayu.disconnect() ?? null);
 	},
 
 	async 'what a change says'(run) {

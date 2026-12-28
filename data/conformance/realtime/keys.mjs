@@ -1,7 +1,8 @@
 // The keys of one comparison: node keys.mjs <dir>
 //
 // Both servers check tokens with <dir>/jwks.json. <dir>/servers.json has what the clients come with: the service of this
-// repository knows a project by its publishable key, Supabase's by a token for `anon`.
+// repository knows a project by its publishable key and its server by a secret one, Supabase's by tokens for `anon` and
+// `service_role`.
 
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -39,6 +40,7 @@ save('servers.json', {
 		http: 'http://bench.local:8080/realtime/v1',
 		database: 'postgres://postgres@127.0.0.1:5432/postgres',
 		key: 'bench',
+		secret: 'oxs_bench',
 		tokens
 	},
 	theirs: {
@@ -46,6 +48,7 @@ save('servers.json', {
 		http: 'http://realtime-dev.localhost:4000',
 		database: 'postgres://supabase_admin:postgres@127.0.0.1:5433/postgres',
 		key: token({ role: 'anon', iss: 'supabase' }),
+		secret: token({ role: 'service_role', iss: 'supabase' }),
 		tokens
 	}
 });

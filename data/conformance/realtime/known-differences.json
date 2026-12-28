@@ -108,6 +108,36 @@
       "reason": "It was refused at once.",
       "ours": {"result": null, "heard": {}},
       "theirs": {"result": null, "heard": {"closed": [[null, null, "realtime:changes", "postgres_changes", {"data": {"columns": [], "commit_timestamp": null, "errors": ["Error 401: Unauthorized"], "record": {}, "schema": "public", "table": "closed", "type": "INSERT"}, "ids": ["* public closed"]}]]}}
+    },
+    {
+      "step": "who is there in private channels: is there",
+      "reason": "Whoever says that they are there without having asked for presence hears here of themselves once, with the change, and there twice: with the state and with the change.",
+      "ours": {"result": null, "heard": {"late": [["1", "8", "realtime:hall", "phx_reply", {"response": {}, "status": "ok"}], ["1", null, "realtime:hall", "presence_state", {"one": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}}], [null, null, "realtime:hall", "presence_diff", {"joins": {"late": {"metas": [{"at": 4, "phx_ref": "<ref>"}]}}, "leaves": {}}]]}},
+      "theirs": {"result": null, "heard": {"late": [["1", "8", "realtime:hall", "phx_reply", {"response": {}, "status": "ok"}], ["1", null, "realtime:hall", "presence_state", {"late": {"metas": [{"at": 4, "phx_ref": "<ref>"}]}, "one": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}}], ["1", null, "realtime:hall", "presence_diff", {"joins": {"late": {"metas": [{"at": 4, "phx_ref": "<ref>"}]}}, "leaves": {}}]]}}
+    },
+    {
+      "step": "who is there in private channels: the server is there",
+      "reason": "Its number of the join is null, as in every message of that kind. There a socket that had not asked for presence when it joined gets the number.",
+      "ours": {"result": null, "heard": {"late": [[null, null, "realtime:hall", "presence_diff", {"joins": {"server": {"metas": [{"at": 5, "phx_ref": "<ref>"}]}}, "leaves": {}}]]}},
+      "theirs": {"result": null, "heard": {"late": [["1", null, "realtime:hall", "presence_diff", {"joins": {"server": {"metas": [{"at": 5, "phx_ref": "<ref>"}]}}, "leaves": {}}]]}}
+    },
+    {
+      "step": "who is there in private channels: one is not there any more",
+      "reason": "Its number of the join is null, as in every message of that kind. There a socket that had not asked for presence when it joined gets the number.",
+      "ours": {"result": null, "heard": {"late": [[null, null, "realtime:hall", "presence_diff", {"joins": {}, "leaves": {"one": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}}}]]}},
+      "theirs": {"result": null, "heard": {"late": [["1", null, "realtime:hall", "presence_diff", {"joins": {}, "leaves": {"one": {"metas": [{"at": 1, "phx_ref": "<ref>"}]}}}]]}}
+    },
+    {
+      "step": "messages from the database: a longer one",
+      "reason": "A message of more than 256 KiB is left out, with a warning in the database. There the limit is 3,000 kB.",
+      "ours": {"result": null, "heard": {}},
+      "theirs": {"result": null, "heard": {"one": [{"event": "broadcast", "payload": {"event": "moved", "meta": {"id": "<uuid>"}, "payload": {"id": "<uuid>", "x": "<300000 characters>"}, "type": "broadcast"}, "ref": null, "topic": "realtime:hall"}], "two": [{"binary": 4, "event": "moved", "metadata": "{\"id\":\"<uuid>\"}", "payload": {"id": "<uuid>", "x": "<300000 characters>"}, "topic": "realtime:hall"}]}}
+    },
+    {
+      "step": "messages from the database: the last ones once more",
+      "reason": "No message is kept, so none can come again.",
+      "ours": {"result": null, "heard": {"two": [["1", "3", "realtime:hall", "phx_reply", {"response": {"postgres_changes": []}, "status": "ok"}], ["1", "1", "realtime:hall", "phx_close", {}]]}},
+      "theirs": {"result": null, "heard": {"two": [["1", "3", "realtime:hall", "phx_reply", {"response": {"postgres_changes": []}, "status": "ok"}], ["1", "1", "realtime:hall", "phx_close", {}], ["1", null, "realtime:hall", "broadcast", {"event": "UPDATE", "meta": {"id": "<uuid>", "replayed": true}, "payload": {"id": "<uuid>", "old_record": {"at": "2026-12-28T01:02:03.5+00:00", "id": 1, "tags": ["a", null], "title": "é \"x\"", "topic": "hall"}, "operation": "UPDATE", "record": {"at": "2026-12-28T01:02:03.5+00:00", "id": 1, "tags": ["a", null], "title": null, "topic": "hall"}, "schema": "public", "table": "letters"}, "type": "broadcast"}], ["1", null, "realtime:hall", "broadcast", {"event": "DELETE", "meta": {"id": "<uuid>", "replayed": true}, "payload": {"id": "<uuid>", "old_record": {"at": "2026-12-28T01:02:03.5+00:00", "id": 1, "tags": ["a", null], "title": null, "topic": "hall"}, "operation": "DELETE", "record": null, "schema": "public", "table": "letters"}, "type": "broadcast"}]]}}
     }
   ]
 }
