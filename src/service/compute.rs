@@ -1614,9 +1614,9 @@ pub async fn apply_approved(
 // ------------------------------------------------------------------ owners going away
 
 /// Hook (before an environment, a project or a workspace is deleted, and
-/// before any other lock of that transaction): its app instances leave
-/// their nodes' desired state, and its disks are deleted a day later. The
-/// other rows go with the cascade.
+/// before any other lock of that transaction): its app instances and its
+/// builds leave their nodes' desired state, and its disks are deleted a day
+/// later. The other rows go with the cascade.
 pub async fn on_owner_deleting(
     conn: &mut PgConnection,
     workspace_id: Option<Uuid>,
@@ -1624,7 +1624,10 @@ pub async fn on_owner_deleting(
     environment_id: Option<Uuid>,
 ) -> AppResult<Effects> {
     let environments = repo::compute::lock_environments(conn, workspace_id, project_id, environment_id).await?;
-    let placed = repo::compute::instance_nodes(&mut *conn, &environments, None).await?;
+    let mut placed = repo::compute::instance_nodes(&mut *conn, &environments, None).await?;
+    let builds = repo::builds::placed_for(&mut *conn, &environments).await?;
+    let room_for_builds = !builds.is_empty();
+    placed.extend(builds);
     if placed.is_empty() {
         repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
         return Ok(Effects::default());
@@ -1637,7 +1640,7 @@ pub async fn on_owner_deleting(
     repo::compute::delete_instances(conn, &ids).await?;
     repo::apps::delete_volumes_of(&mut *conn, &environments).await?;
     let bumped = repo::fleet::bump_generations(conn, &nodes, false).await?;
-    Ok(Effects { bumped, http_routes_changed: true, kick: true, ..Effects::default() })
+    Ok(Effects { bumped, http_routes_changed: true, kick: true, room_for_builds, ..Effects::default() })
 }
 
 // ------------------------------------------------------------------ project summary

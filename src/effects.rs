@@ -35,6 +35,8 @@ pub struct Effects {
     pub restart: Vec<Uuid>,
     /// Commands in containers of which there is something new ([`crate::compute::exec::Exec::news`]).
     pub commands: Vec<Uuid>,
+    /// A build has left its node, and another one may begin there ([`crate::compute::builds::kick`]).
+    pub room_for_builds: bool,
 }
 
 impl Effects {
@@ -50,6 +52,9 @@ impl Effects {
         }
         if self.kick {
             state.fleet.kick_scheduler();
+        }
+        if self.room_for_builds {
+            crate::compute::builds::kick(state);
         }
         if self.routes_changed {
             crate::db::routes::changed(state).await;
@@ -73,6 +78,7 @@ impl Effects {
         self.attention.extend(other.attention);
         self.restart.extend(other.restart);
         self.commands.extend(other.commands);
+        self.room_for_builds |= other.room_for_builds;
     }
 
     /// Commits `tx`, then applies the effects, in a detached task: dropping

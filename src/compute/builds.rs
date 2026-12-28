@@ -372,6 +372,25 @@ pub fn kick(state: &AppState) {
     tokio::spawn(async move { run(&state).await });
 }
 
+/// Builds whose deployment is gone leave their nodes. Whoever deletes an environment takes its builds along
+/// ([`crate::service::compute::on_owner_deleting`]); one that stayed would keep the only place for a build for good.
+pub async fn end_strays(state: &AppState) -> AppResult<()> {
+    let mut tx = state.db.begin().await?;
+    let mut nodes = repo::builds::delete_strays(&mut *tx).await?;
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let ended = nodes.len();
+    nodes.sort();
+    nodes.dedup();
+    repo::fleet::lock_nodes(&mut tx, &nodes).await?;
+    let bumped = repo::fleet::bump_generations(&mut tx, &nodes, false).await?;
+    tx.commit().await?;
+    tracing::warn!(ended, "ended builds whose deployment is gone");
+    state.fleet.hub.publish_all(&bumped);
+    Ok(())
+}
+
 async fn remove_instance(conn: &mut sqlx::PgConnection, b: &BuildRow) -> AppResult<Vec<(Uuid, i64)>> {
     let (Some(instance), Some(node)) = (b.instance_id, b.node_id) else { return Ok(Vec::new()) };
     repo::builds::delete_instance(&mut *conn, instance).await?;

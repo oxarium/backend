@@ -551,6 +551,75 @@ async fn a_build_without_its_link_fails_alone() {
     assert_eq!(source, json!({ "type": "git", "clone_url": ADDRESS }));
 }
 
+/// What a build is for can go while it runs: a preview goes with its branch, and that is when its code comes to
+/// production. The build goes with it, however far it is, and the next one has its place at once.
+#[tokio::test]
+async fn a_build_goes_with_what_it_is_for() {
+    let s = &Server::start().await;
+    let (app, owner) = (&s.app, &s.owner.auth);
+    let git = json!({ "source": { "type": "git" } });
+    s.linked(json!({ "provider": "git", "url": ADDRESS })).await;
+    let web = json!({
+        "name": "web", "state": "succeeded", "builder": "node", "runtime": "container", "start": "node a.js",
+        "digest": format!("sha256:{}", "5e".repeat(32)), "image_bytes": 81_234_567, "duration_ms": 84_211,
+    });
+    let building = json!({ "phase": "building", "services": [], "failure": null });
+    // Its images are taken, and it still puts its layers away.
+    let taken = json!({ "phase": "done", "services": [web], "failure": null });
+    let failed = json!({ "phase": "building", "services": [], "failure": "build_failed" });
+    // The one that the server is told to do, as soon as it is another one. Nobody asks for it here.
+    let after = async |gone: &Value| {
+        for _ in 0..100 {
+            let desired = s.node.desired(0, 0).await;
+            desired.assert(200, "");
+            let build = desired.body["instances"].as_array().unwrap().iter().find(|i| i["kind"] == "build").cloned();
+            match build {
+                Some(build) if build["id"] != gone["id"] => return build,
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        panic!("the next build does not begin");
+    };
+
+    for said in [building, taken] {
+        let preview = app.create_environment(owner, s.project, "cart").await;
+        let path = format!("/v1/environments/{preview}/deployments");
+        app.post(&path, owner, git.clone()).await.assert(StatusCode::CREATED, "");
+        let build = s.build().await.expect("a build");
+        s.says(&build, "running", said.clone()).await;
+        s.deploy(git["source"].clone()).await.assert(StatusCode::CREATED, "");
+        assert_eq!(s.build().await.expect("it goes on")["id"], build["id"], "{said}");
+        app.delete(&format!("/v1/environments/{preview}"), owner).await.assert(StatusCode::NO_CONTENT, "");
+        let next = after(&build).await;
+        // What the server still has to say about the one that is gone changes nothing.
+        s.says(&build, "stopped", said).await;
+        assert_eq!(s.build().await.expect("production's")["id"], next["id"]);
+        s.says(&next, "stopped", failed.clone()).await;
+        assert_eq!(s.build().await, None);
+    }
+
+    // The same with a project.
+    let (other, production) = app.create_project(owner, s.owner.workspace_id, "Other").await;
+    let link = json!({ "provider": "git", "url": ADDRESS });
+    app.put(&format!("/v1/projects/{other}/repository"), owner, link).await.assert(StatusCode::OK, "");
+    let path = format!("/v1/environments/{production}/deployments");
+    app.post(&path, owner, git.clone()).await.assert(StatusCode::CREATED, "");
+    let build = s.build().await.expect("a build");
+    s.deploy(git["source"].clone()).await.assert(StatusCode::CREATED, "");
+    let sure = json!({ "confirm_name": "Other" });
+    app.delete_json(&format!("/v1/projects/{other}"), owner, sure).await.assert(StatusCode::NO_CONTENT, "");
+    let next = after(&build).await;
+
+    // And when it went in a way that nobody thought of.
+    let gone = "DELETE FROM deployments WHERE id = (SELECT deployment_id FROM builds WHERE instance_id = $1)";
+    let id: Uuid = next["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(sqlx::query(gone).bind(id).execute(&app.owner_db).await.unwrap().rows_affected(), 1);
+    s.deploy(git["source"].clone()).await.assert(StatusCode::CREATED, "");
+    assert_eq!(s.build().await.expect("it stands in the way")["id"], next["id"]);
+    builds::end_strays(&app.state).await.unwrap();
+    assert_ne!(s.build().await.expect("the last one")["id"], next["id"]);
+}
+
 /// A server that builds nothing says why, before anybody tries.
 #[tokio::test]
 async fn an_old_agent_and_a_small_server_build_nothing() {

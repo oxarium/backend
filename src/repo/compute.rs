@@ -788,8 +788,8 @@ pub async fn insert_instance(conn: &mut PgConnection, i: &NewAppInstance<'_>) ->
     .map(|_| ())
 }
 
-/// Deletes app instances (their nodes locked by the caller); open
-/// operations on them fail.
+/// Deletes instances of apps and builds (their nodes locked by the caller);
+/// open operations on them fail.
 pub async fn delete_instances(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
@@ -802,7 +802,7 @@ pub async fn delete_instances(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(
     .bind(ids)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("DELETE FROM instances WHERE id = ANY($1) AND service_id IS NOT NULL")
+    sqlx::query("DELETE FROM instances WHERE id = ANY($1) AND (service_id IS NOT NULL OR kind = 'build')")
         .bind(ids)
         .execute(conn)
         .await

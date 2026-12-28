@@ -204,6 +204,27 @@ pub async fn delete_instance(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sq
     sqlx::query("DELETE FROM instances WHERE id = $1 AND kind = 'build'").bind(id).execute(db).await.map(|_| ())
 }
 
+/// The builds that run for these environments, and the nodes that hold them.
+pub async fn placed_for(db: impl PgExecutor<'_>, environments: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT i.id, i.node_id FROM builds b JOIN instances i ON i.id = b.instance_id \
+         WHERE b.environment_id = ANY($1) ORDER BY i.node_id, i.id",
+    )
+    .bind(environments)
+    .fetch_all(db)
+    .await
+}
+
+/// Builds that belong to no deployment any more leave their nodes, which it returns.
+pub async fn delete_strays(db: impl PgExecutor<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "DELETE FROM instances i WHERE i.kind = 'build' \
+           AND NOT EXISTS (SELECT 1 FROM builds b WHERE b.instance_id = i.id) RETURNING i.node_id",
+    )
+    .fetch_all(db)
+    .await
+}
+
 /// `artifacts_key`: where the builder puts what it leaves behind. `None`: its node brings it.
 pub async fn set_building(
     db: impl PgExecutor<'_>,

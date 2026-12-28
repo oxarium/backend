@@ -455,6 +455,9 @@ pub async fn maintenance(state: &AppState) {
     if let Err(err) = crate::service::git::catch_up(state).await {
         tracing::warn!(error = ?err, "deploying the pushes that waited failed");
     }
+    if let Err(err) = builds::end_strays(state).await {
+        tracing::warn!(error = ?err, "ending builds whose deployment is gone failed");
+    }
     builds::run(state).await;
     if let Err(err) = crate::service::previews::expire(state).await {
         tracing::warn!(error = ?err, "removing idle previews failed");
