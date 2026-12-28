@@ -9,7 +9,7 @@ use crate::settings::about;
 use crate::values::{Names, Values};
 
 /// What stands for a password in a text that everybody may see.
-const HIDDEN: &str = "••••••••";
+pub(crate) const HIDDEN: &str = "••••••••";
 
 /// One of these variables.
 pub struct Gift {
