@@ -2,6 +2,7 @@
 //! [`crate::service::sandboxes`]; here is what a server gets of one, what its words mean, and what ends one that nobody
 //! speaks of any more.
 
+pub mod images;
 pub mod numbers;
 pub mod reports;
 pub mod servers;

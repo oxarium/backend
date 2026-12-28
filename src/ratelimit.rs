@@ -67,7 +67,8 @@ pub struct RateLimits {
     pub sensitive_account: Limiter<Uuid>,
     /// Imports started per workspace (migration.md: 10 an hour).
     pub import_workspace: Limiter<Uuid>,
-    /// Images that one person has looked up at strangers' registries ([`crate::apps::images`]).
+    /// Images that one person, or one project for its sandboxes, has looked up at strangers' registries
+    /// ([`crate::apps::images`]).
     pub app_images_person: Limiter<Uuid>,
     /// Commands and terminals in containers per workspace (exec.md: 30 a minute).
     pub commands_workspace: Limiter<Uuid>,
