@@ -33,6 +33,7 @@ use crate::domain::NodeStatus;
 use crate::error::{AppError, AppResult};
 use crate::ratelimit::Limiter;
 use crate::repo;
+use crate::sandboxes::servers::CannotSandbox;
 use crate::state::AppState;
 use agent::PeerCache;
 
@@ -99,6 +100,16 @@ pub const NODE_GATE_TTL: Duration = Duration::from_secs(5);
 /// How often the server certificate's remaining lifetime is checked.
 const CERT_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// What the servers can do besides running apps.
+#[derive(Clone, Copy, Debug)]
+pub struct Offers {
+    /// Build from an upload.
+    pub uploads: bool,
+    /// Build from a repository, or why not.
+    pub git: Result<(), CannotBuild>,
+    pub sandboxes: Result<(), CannotSandbox>,
+}
+
 pub struct Fleet {
     pub ca: FleetCa,
     pub ipam: Ipam,
@@ -108,9 +119,8 @@ pub struct Fleet {
     pub hub: hub::Hub,
     /// Node status per id (mTLS gate), cached ≤ 5 s.
     pub gate: TtlCache<Uuid, NodeStatus>,
-    /// Whether something is built here from an upload, and from a repository, or why not: every page of the console
-    /// asks (`GET /v1/meta`). Cached as long.
-    pub builds: TtlCache<(), (bool, Result<(), CannotBuild>)>,
+    /// What the servers can do: every page of the console asks (`GET /v1/meta`). Cached as long.
+    pub offers: TtlCache<(), Offers>,
     pub join_limiter: Limiter<IpAddr>,
     pub renew_limiter: Limiter<Uuid>,
     pub report_limiter: Limiter<Uuid>,
@@ -155,7 +165,7 @@ impl Fleet {
             tls,
             hub: hub::Hub::default(),
             gate: TtlCache::new(NODE_GATE_TTL, 100_000),
-            builds: TtlCache::new(NODE_GATE_TTL, 1),
+            offers: TtlCache::new(NODE_GATE_TTL, 1),
             join_limiter: Limiter::new(join_rate, Duration::from_secs(60) / join_rate),
             renew_limiter: Limiter::new(5, Duration::from_secs(60)),
             // A command that has ended is told at once, and whoever works in a container runs many (exec.md).
@@ -181,7 +191,7 @@ impl Fleet {
     /// Drops what is cached of a node that is another one now (its status or its size changed here).
     pub fn forget_node(&self, node_id: Uuid) {
         self.gate.remove(&node_id);
-        self.builds.remove(&());
+        self.offers.remove(&());
     }
 
     pub fn peer_cache(&self) -> Option<Arc<PeerCache>> {
