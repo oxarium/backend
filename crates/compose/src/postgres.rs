@@ -59,6 +59,7 @@ pub(crate) fn access<'v>(
     }
     const INIT: &str = "/docker-entrypoint-initdb.d";
     let mounts = service.mounts.iter().map(|m| &m.path).chain(&service.lost);
+    let mounts = mounts.chain(service.folders.iter().map(|(path, _)| path));
     if mounts.chain(service.files.iter().map(|f| &f.path)).any(|path| path.starts_with(INIT)) {
         return Err("It is filled by scripts in `/docker-entrypoint-initdb.d`");
     }
