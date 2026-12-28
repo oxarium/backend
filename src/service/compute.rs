@@ -386,10 +386,11 @@ pub async fn delete_service(
     }
     let mut tx = state.db.begin().await?;
     let row = repo::compute::lock_service(&mut tx, service_id).await?.ok_or_else(AppError::not_found)?;
-    if repo::compute::service_runtime_count(&mut *tx, row.id).await? > 0 {
+    if repo::compute::is_in_use(&mut *tx, row.id).await? {
         return Err(AppError::conflict(
             ErrorCode::Conflict,
-            "The service still runs in an environment: remove it from every environment first.",
+            "An environment still runs the service, or a deployment with it is under way: remove it from every \
+             environment first, or cancel the deployment.",
         ));
     }
     repo::compute::delete_service(&mut *tx, row.id).await?;
@@ -403,8 +404,8 @@ pub async fn delete_service(
             .meta(json!({ "kind": row.kind })),
     )
     .await?;
-    tx.commit().await?;
-    Ok(())
+    // Its addresses go with it, those of a deployment that never became ready too.
+    Effects { http_routes_changed: true, ..Effects::default() }.commit(state, tx).await
 }
 
 // ------------------------------------------------------------------ service runtimes (views)
