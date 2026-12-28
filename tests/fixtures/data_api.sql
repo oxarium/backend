@@ -1,5 +1,5 @@
 -- The Data API in a project's database, as the agent sets it up: src/postgres/data_api.rs of its commit
--- fc8e845135fe90bef0a52c2ab1abdf084f364d18, written by scripts/agent_sql.py.
+-- aa385d640c1bd3e5c98814a34144ef59fd52f1ec, written by scripts/agent_sql.py.
 
 CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION CURRENT_USER;
 REVOKE ALL ON SCHEMA auth FROM PUBLIC;
@@ -35,6 +35,27 @@ END $f$;
 ALTER FUNCTION auth.data_api_embed_too_large() OWNER TO CURRENT_USER;
 REVOKE ALL ON FUNCTION auth.data_api_embed_too_large() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION auth.data_api_embed_too_large() TO anon, authenticated, service_role;
+-- The caller's own verified second steps, from the claims: a policy can ask for `aal2` only from those who have
+-- one. For everybody, like the helpers: a policy without TO reads it as anon and as the app's server too. The
+-- types have GoTrue's names and labels, because Postgres writes them into the text of such a policy. A label that
+-- is not known here is null, and its row stays. Made once: replacing a view waits for everybody who reads it.
+DO $do$ BEGIN
+    IF pg_catalog.to_regclass('auth.mfa_factors') IS NULL THEN
+        CREATE TYPE auth.factor_type AS ENUM ('totp', 'webauthn', 'phone', 'recovery_code');
+        CREATE TYPE auth.factor_status AS ENUM ('unverified', 'verified');
+        CREATE VIEW auth.mfa_factors WITH (security_invoker = true) AS
+            SELECT (f.v OPERATOR(pg_catalog.->>) 'id')::pg_catalog.uuid AS id,
+                   auth.uid() AS user_id,
+                   CASE WHEN pg_catalog.pg_input_is_valid(f.v OPERATOR(pg_catalog.->>) 'factor_type', 'auth.factor_type')
+                        THEN (f.v OPERATOR(pg_catalog.->>) 'factor_type')::auth.factor_type END AS factor_type,
+                   'verified'::auth.factor_status AS status
+              FROM pg_catalog.jsonb_array_elements(auth.jwt() OPERATOR(pg_catalog.->) 'factors') AS f(v);
+        ALTER TYPE auth.factor_type OWNER TO CURRENT_USER;
+        ALTER TYPE auth.factor_status OWNER TO CURRENT_USER;
+        ALTER VIEW auth.mfa_factors OWNER TO CURRENT_USER;
+        GRANT SELECT ON auth.mfa_factors TO PUBLIC;
+    END IF;
+END $do$;
 CREATE TABLE IF NOT EXISTS _platform.data_api (
     id       boolean PRIMARY KEY DEFAULT true CHECK (id),
     enabled  boolean NOT NULL DEFAULT false,

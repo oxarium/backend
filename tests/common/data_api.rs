@@ -6,10 +6,17 @@
 use sqlx::PgConnection;
 
 const SQL: &str = include_str!("../fixtures/data_api.sql");
+const MESSAGES: &str = include_str!("../fixtures/messages.sql");
 
 /// The roles, which all databases of the cluster share. Nobody logs in as one of them here.
-const ROLES: [(&str, &str); 5] =
-    [("anon", ""), ("authenticated", ""), ("service_role", "BYPASSRLS"), ("authenticator", ""), ("oxa_service", "")];
+const ROLES: [(&str, &str); 6] = [
+    ("anon", ""),
+    ("authenticated", ""),
+    ("service_role", "BYPASSRLS"),
+    ("authenticator", ""),
+    ("oxa_service", ""),
+    ("oxa_messages", "BYPASSRLS"),
+];
 
 /// Creates those of the roles that are not there; other tests may do the same right now.
 pub async fn roles(db: &mut PgConnection) {
@@ -49,6 +56,14 @@ pub async fn switch_on(db: &mut PgConnection, migration: &str, schemas: &[&str])
         ),
     )
     .await;
+}
+
+/// What the agent sets up after it: the schema `realtime`, whose table belongs to the role `migration`.
+pub async fn messages(db: &mut PgConnection, migration: &str) {
+    let sql = MESSAGES
+        .replace("OWNER TO migration;", &format!("OWNER TO {migration};"))
+        .replace("TO app;", &format!("TO {migration};"));
+    run(db, &format!("BEGIN; SET LOCAL event_triggers = off; {sql} COMMIT;")).await;
 }
 
 async fn run(db: &mut PgConnection, sql: &str) {
