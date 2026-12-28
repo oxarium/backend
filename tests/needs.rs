@@ -524,6 +524,28 @@ async fn a_file_speaks_for_its_own_version() {
     assert_eq!(shop.definitions().await, none);
 }
 
+/// The one that a first build has made of a project that named none.
+#[tokio::test]
+async fn the_first_service_gives_way_to_a_file_and_not_to_a_person() {
+    let shop = Shop::start().await;
+    let (app, owner, production) = (&shop.server.app, shop.owner(), shop.production);
+    let staging = app.create_environment(owner, shop.project, "staging").await;
+    let (id, _) = shop.version(owner, staging, 1, "", &["web"]).await;
+    shop.ready(id).await;
+
+    // Production has never had it, and its file names another one.
+    let (id, told) = shop.version(owner, production, 2, "[services.site]\nkind = \"web\"\n", &["site"]).await;
+    shop.ready(id).await;
+    assert_eq!(told, json!([["web", true, ".", null]]));
+
+    // Somebody adds one beside it.
+    let api = json!({ "name": "api", "kind": "api", "root": "server" });
+    let made = app.post(&format!("/v1/projects/{}/services", shop.project), owner, api).await;
+    made.assert(StatusCode::CREATED, "");
+    let (_, told) = shop.version(owner, production, 3, "", &["api", "web"]).await;
+    assert_eq!(told, json!([["api", false, "server", null], ["site", true, ".", null], ["web", false, ".", null]]));
+}
+
 #[tokio::test]
 async fn what_somebody_has_set_stays() {
     let shop = Shop::start().await;

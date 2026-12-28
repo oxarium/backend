@@ -206,7 +206,11 @@ async fn spec(
     let project = repo::projects::get(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
     let prefix = format!("{registry}/{}", project.project_ref);
     let services = repo::compute::services_of_project(&mut *conn, b.project_id).await?;
-    let in_production = if services.iter().any(|s| s.made_by == ServiceMaker::Build) {
+    let has = |maker: ServiceMaker| services.iter().any(|s| s.made_by == maker);
+    // The one of a project that named none is one of its services once it was live in production, or once somebody has
+    // added another one. Before that a file may name others in its place.
+    let is_settled = has(ServiceMaker::Person);
+    let in_production = if has(ServiceMaker::Build) && !is_settled {
         repo::compute::services_in_production(&mut *conn, b.project_id).await?
     } else {
         Vec::new()
@@ -220,7 +224,7 @@ async fn spec(
             let if_listed = match s.made_by {
                 ServiceMaker::Person => false,
                 ServiceMaker::File => true,
-                ServiceMaker::Build => !in_production.contains(&s.id),
+                ServiceMaker::Build => !is_settled && !in_production.contains(&s.id),
             };
             json!({
                 "name": s.name, "if_listed": if_listed, "root": (!is_from_file("root")).then_some(&s.root),
