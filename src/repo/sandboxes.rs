@@ -45,7 +45,7 @@ pub struct Server {
     pub coming_bytes: i64,
     /// What they may still write.
     pub unwritten_bytes: i64,
-    /// What those that wait to run make its desired state longer by.
+    /// What waits for them makes its desired state longer by so much: those that do not run yet, and commands.
     pub waiting_bytes: i64,
     pub sandboxes: i64,
     /// Addresses that rest after a sandbox.
@@ -58,6 +58,26 @@ pub struct Server {
     pub has_image: bool,
 }
 
+/// What a node `n` is told of its sandboxes that do not run yet, and of commands that it has not begun with, in bytes.
+macro_rules! waiting_bytes {
+    () => {
+        "(COALESCE((SELECT sum(octet_length(w.secret_sealed)) FROM sandboxes w \
+                    WHERE w.node_id = n.id AND w.state = 'starting'), 0) \
+          + COALESCE((SELECT sum(octet_length(w.params::text) + octet_length(w.secret_sealed)) \
+                      FROM service_commands w \
+                      WHERE w.node_id = n.id AND w.sandbox_id IS NOT NULL AND w.state = 'waiting' \
+                        AND NOT w.settled), 0))::bigint"
+    };
+}
+
+/// The same for one that the caller has locked.
+pub async fn waiting_on(db: impl PgExecutor<'_>, node_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(concat!("SELECT ", waiting_bytes!(), " FROM nodes n WHERE n.id = $1"))
+        .bind(node_id)
+        .fetch_one(db)
+        .await
+}
+
 /// The servers that sandboxes could run on. With the row of one of them locked its numbers are exact: whoever starts
 /// one there and whoever writes down that one is gone has it locked too. `image_digest`: of the image that one is to
 /// have.
@@ -66,12 +86,14 @@ pub async fn servers(
     only: Option<Uuid>,
     image_digest: Option<&str>,
 ) -> Result<Vec<Server>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT n.id, n.pool, n.agent_version, n.cannot_sandbox, n.health = 'healthy' AS healthy, n.memory_bytes, \
                 (n.usage->>'memory_bytes_available')::bigint AS memory_free, \
                 (n.usage->>'disk_bytes_used')::bigint AS disk_used, \
                 (n.usage->>'disk_bytes_available')::bigint AS disk_free, \
-                c.taken_bytes, c.coming_bytes, c.unwritten_bytes, c.waiting_bytes, c.sandboxes, c.others, r.resting, \
+                c.taken_bytes, c.coming_bytes, c.unwritten_bytes, c.sandboxes, c.others, r.resting, ",
+        waiting_bytes!(),
+        " AS waiting_bytes, \
                 ceil(LEAST(c.next_free_s, r.next_free_s))::bigint AS next_free_s, \
                 EXISTS (SELECT 1 FROM sandboxes h \
                         WHERE h.image_digest = $2 AND h.node_id = n.id \
@@ -84,7 +106,6 @@ pub async fn servers(
                     COALESCE(sum(GREATEST((i.spec->'resources'->>'disk_bytes')::bigint \
                                           - COALESCE(s.written_bytes, 0), 0)) \
                              FILTER (WHERE i.kind = 'sandbox'), 0)::bigint AS unwritten_bytes, \
-                    COALESCE(sum(octet_length(s.secret_sealed)), 0)::bigint AS waiting_bytes, \
                     count(*) FILTER (WHERE i.kind = 'sandbox') AS sandboxes, \
                     count(*) FILTER (WHERE i.kind <> 'sandbox') AS others, \
                     min(CASE WHEN i.kind <> 'sandbox' THEN NULL \
@@ -96,8 +117,8 @@ pub async fn servers(
              SELECT count(*) AS resting, min(EXTRACT(EPOCH FROM q.until - now())) AS next_free_s \
              FROM sandbox_rests q WHERE q.node_id = n.id AND q.until > now()) r \
          WHERE n.status = 'ready' AND n.pool IN ('system', 'compute') AND ($1::uuid IS NULL OR n.id = $1) \
-         ORDER BY n.id",
-    )
+         ORDER BY n.id"
+    ))
     .bind(only)
     .bind(image_digest)
     .fetch_all(db)

@@ -6,8 +6,11 @@ use http::StatusCode;
 
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, Auth};
+use crate::http::handlers::commands::WaitQuery;
 use crate::http::handlers::path_id;
 use crate::http::inflight::Slot;
+use crate::service::commands::wait_of;
+use crate::service::sandbox_commands::{self, SandboxCommand};
 use crate::service::sandboxes::{self, CreateRequest, ExtendRequest, Sandbox};
 use crate::state::AppState;
 use crate::validation::Page;
@@ -61,4 +64,40 @@ pub async fn extend(
     ApiJson(request): ApiJson<ExtendRequest>,
 ) -> AppResult<Json<Sandbox>> {
     sandboxes::extend(&state, &caller, path_id(&sandbox_id)?, request).await.map(Json)
+}
+
+/// `POST /v1/sandboxes/{sandbox_id}/commands`
+pub async fn run_command(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    slot: Option<Extension<Slot>>,
+    Path(sandbox_id): Path<String>,
+    ApiJson(request): ApiJson<sandbox_commands::CreateRequest>,
+) -> AppResult<(StatusCode, Json<SandboxCommand>)> {
+    let id = path_id(&sandbox_id)?;
+    let command = sandbox_commands::create(&state, &caller, id, request, slot.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(command)))
+}
+
+/// `GET /v1/sandboxes/{sandbox_id}/commands/{command_id}`
+pub async fn command(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    slot: Option<Extension<Slot>>,
+    Path((sandbox_id, command_id)): Path<(String, String)>,
+    Query(query): Query<WaitQuery>,
+) -> AppResult<Json<SandboxCommand>> {
+    let of = (path_id(&sandbox_id)?, path_id(&command_id)?);
+    let wait = wait_of(query.wait_s.as_deref())?;
+    sandbox_commands::get(&state, &caller, of, wait, slot.as_deref()).await.map(Json)
+}
+
+/// `DELETE /v1/sandboxes/{sandbox_id}/commands/{command_id}`
+pub async fn end_command(
+    State(state): State<AppState>,
+    Auth(caller): Auth,
+    Path((sandbox_id, command_id)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    sandbox_commands::end(&state, &caller, (path_id(&sandbox_id)?, path_id(&command_id)?)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

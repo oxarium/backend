@@ -74,8 +74,9 @@ pub struct RateLimits {
     pub sandboxes_project: Limiter<Uuid>,
     /// Images that a project's sandboxes bring to a server.
     pub sandbox_images_project: Limiter<Uuid>,
-    /// Calls into one sandbox.
+    /// Calls into one sandbox, and into all of a project.
     pub sandbox_calls: Limiter<Uuid>,
+    pub sandbox_calls_project: Limiter<Uuid>,
     /// Commands and terminals in containers per workspace (exec.md: 30 a minute).
     pub commands_workspace: Limiter<Uuid>,
     /// Queries that wait for a person's yes per workspace: each is kept whole.
@@ -120,6 +121,7 @@ impl RateLimits {
             sandboxes_project: Limiter::new(60, Duration::from_secs(1)),
             sandbox_images_project: Limiter::new(20, Duration::from_secs(180)),
             sandbox_calls: Limiter::new(300, Duration::from_millis(200)),
+            sandbox_calls_project: Limiter::new(1200, Duration::from_millis(50)),
             commands_workspace: Limiter::new(30, Duration::from_secs(2)),
             held_queries_workspace: Limiter::new(30, Duration::from_secs(2)),
             alert_message_workspace: Limiter::new(20, Duration::from_secs(180)),
@@ -148,6 +150,7 @@ impl RateLimits {
         self.sandboxes_project.prune();
         self.sandbox_images_project.prune();
         self.sandbox_calls.prune();
+        self.sandbox_calls_project.prune();
         self.commands_workspace.prune();
         self.held_queries_workspace.prune();
         self.alert_message_workspace.prune();
