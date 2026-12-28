@@ -40,7 +40,12 @@ pub enum Code {
     // Notes only, from here on.
     PortNotOpened,
     NotFollowed,
+    /// The file does not start this service by itself.
     NotStarted,
+    /// It does what Oxarium does itself, so it is not started.
+    Replaced,
+    /// It only serves whoever develops the code, so it is not started.
+    NotNeeded,
     /// Two services have the same disk.
     SharedDisk,
     /// `./data:/data` is a disk of the app here.
@@ -48,6 +53,10 @@ pub enum Code {
     /// A volume that the file does not list.
     DiskAdded,
     EnvFile,
+    /// The file sets a service up for developing, and here it runs as it was built.
+    ForDeveloping,
+    /// `http://localhost:8000` is the address of a service here.
+    OwnAddress,
 }
 
 impl Code {
@@ -74,10 +83,14 @@ impl Code {
             Self::PortNotOpened => "port_not_opened",
             Self::NotFollowed => "not_followed",
             Self::NotStarted => "not_started",
+            Self::Replaced => "replaced",
+            Self::NotNeeded => "not_needed",
             Self::SharedDisk => "shared_disk",
             Self::FolderToDisk => "folder_to_disk",
             Self::DiskAdded => "disk_added",
             Self::EnvFile => "env_file",
+            Self::ForDeveloping => "for_developing",
+            Self::OwnAddress => "own_address",
         }
     }
 }
