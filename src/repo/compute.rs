@@ -183,6 +183,7 @@ pub struct ServiceRow {
     pub kind: ServiceKind,
     pub root: String,
     pub config: Value,
+    /// Those of `config` that the `oxarium.toml` has set, and `root` when it has.
     pub config_keys_from_file: Vec<String>,
     #[sqlx(try_from = "String")]
     pub made_by: ServiceMaker,
@@ -202,6 +203,29 @@ pub async fn services_of_project(db: impl PgExecutor<'_>, project_id: Uuid) -> R
         .bind(project_id)
         .fetch_all(db)
         .await
+}
+
+/// The same, for a change of them: nobody else changes them before this transaction ends.
+pub async fn lock_services(conn: &mut PgConnection, project_id: Uuid) -> Result<Vec<ServiceRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        service_columns!(),
+        " FROM services WHERE project_id = $1 ORDER BY name FOR NO KEY UPDATE"
+    ))
+    .bind(project_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// Those that production has.
+pub async fn services_in_production(db: impl PgExecutor<'_>, project_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT r.service_id FROM service_runtimes r JOIN environments e ON e.id = r.environment_id \
+         WHERE r.project_id = $1 AND r.deployment_id IS NOT NULL AND e.kind = 'production'",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
 }
 
 /// Those services of a project that a deployment has started somewhere.
@@ -240,6 +264,12 @@ pub async fn lock_service(conn: &mut PgConnection, id: Uuid) -> Result<Option<Se
         .bind(id)
         .fetch_optional(conn)
         .await
+}
+
+/// Whatever has made it: the project's `oxarium.toml` names it now.
+pub async fn take_into_file(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE services SET made_by = 'file' WHERE id = $1").bind(id).execute(db).await?;
+    Ok(())
 }
 
 /// How many services a project has, and how many it may have. One that a new version of its compose
@@ -1020,6 +1050,25 @@ pub async fn deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Depl
         .bind(id)
         .fetch_optional(db)
         .await
+}
+
+/// The `oxarium.toml` of a deployment, or of the one that it comes from. It is empty where its source has none. `None`:
+/// images without one, which say nothing about their services, and compose files.
+pub async fn file_of_deployment(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+    let text: Option<Option<String>> = sqlx::query_scalar(
+        "WITH RECURSIVE it AS ( \
+             SELECT source_type, source_deployment_id, config_text FROM deployments WHERE id = $1 \
+             UNION ALL \
+             SELECT d.source_type, d.source_deployment_id, d.config_text \
+             FROM it JOIN deployments d ON d.id = it.source_deployment_id \
+         ) \
+         SELECT COALESCE(config_text, CASE WHEN source_type <> 'images' THEN '' END) FROM it \
+         WHERE source_type IN ('images', 'git', 'upload')",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(text.flatten())
 }
 
 /// The deployment as the API shows it. Its plan lists 100 findings (`user_migrations::LISTED_MAX`).

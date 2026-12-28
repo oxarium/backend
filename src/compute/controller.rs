@@ -42,7 +42,7 @@ use crate::repo;
 use crate::repo::app_backups::DiskRow;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
-use crate::service::{AuditCtx, disk_restores};
+use crate::service::{AuditCtx, deployments, disk_restores};
 use crate::state::AppState;
 
 /// Environments per round, rounds per pass.
@@ -1964,6 +1964,7 @@ async fn switch(
     )
     .await?;
     repo::compute::set_active_deployment(&mut *conn, world.env.id, d.id).await?;
+    deployments::define(&mut *conn, &world.env, d).await?;
     cx.effects.attention.extend(world.waiting());
     audit(conn, d, &world.env, "deployment.ready", json!({ "source": d.source_type })).await?;
     if let Some(of) = restored {

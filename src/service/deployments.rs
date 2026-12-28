@@ -422,15 +422,16 @@ pub fn no_bucket() -> AppError {
 
 /// What a project has that names no service (compute.md, "Configuration in the repository").
 const ONLY_SERVICE: &str = "web";
+/// `source_kind` of a version that comes from another environment.
+const PROMOTE_KIND: &str = "promote";
 
-/// The service definitions after `file`, and what the deployment releases.
-/// `Err(detail)`: the file does not fit the project (`config_invalid`).
+/// The services as the version with this file has them.
 struct Resolved {
     /// New definitions to insert.
     create: Vec<(String, ServiceKind, String, ServiceConfig, Vec<String>)>,
     /// The new one is what the first build made of a project that names none.
     unnamed: bool,
-    /// Existing definitions whose file keys changed: id, root, config, keys.
+    /// Those that the project has already and that are others with it: id, root, config, keys.
     update: Vec<(Uuid, String, ServiceConfig, Vec<String>)>,
 }
 
@@ -447,9 +448,13 @@ fn merge(base: &ServiceConfig, old_file_keys: &[String], file: &ServiceConfig) -
     ServiceConfig::from_stored(&Value::Object(map))
 }
 
+/// A file speaks for its own version (compute.md), so what the definitions have from another one counts for nothing
+/// here. `None`: the version says nothing about its services. `Err(detail)`: the file does not fit the project
+/// (`config_invalid`).
 fn resolve(file: Option<File>, existing: &[ServiceRow], built: &[BuiltService]) -> Result<Resolved, String> {
     let mut out = Resolved { create: Vec::new(), unnamed: false, update: Vec::new() };
-    let named = !existing.is_empty() || file.as_ref().is_some_and(|file| !file.services.is_empty());
+    let named = existing.iter().any(|row| row.made_by != ServiceMaker::File || row.name == ONLY_SERVICE)
+        || file.as_ref().is_some_and(|file| !file.services.is_empty());
     if let ([only], false) = (built, named)
         && only.name == ONLY_SERVICE
     {
@@ -458,6 +463,8 @@ fn resolve(file: Option<File>, existing: &[ServiceRow], built: &[BuiltService]) 
         out.unnamed = true;
     }
     let Some(mut file) = file else { return Ok(out) };
+    let is_from_file = |row: &ServiceRow, key: &str| row.config_keys_from_file.iter().any(|set| set == key);
+    let root_by_hand = |row: &ServiceRow| if is_from_file(row, "root") { ".".to_owned() } else { row.root.clone() };
     let is_an_app = existing.iter().any(|service| config::of_a_compose_file(&service.config));
     for (name, service) in file.services.iter_mut() {
         if is_an_app && service.config.disks.is_some() {
@@ -477,8 +484,8 @@ fn resolve(file: Option<File>, existing: &[ServiceRow], built: &[BuiltService]) 
                 service.resolve(name, row.kind).map_err(|e| e.detail)?;
                 let merged =
                     merge(&ServiceConfig::from_stored(&row.config), &row.config_keys_from_file, &service.config);
-                let root = service.root.clone().unwrap_or_else(|| row.root.clone());
-                out.update.push((row.id, root, merged, service.keys.clone()));
+                let root = service.root.clone().unwrap_or_else(|| root_by_hand(row));
+                out.update.push((row.id, root, merged, keys_of(service)));
             }
             None => {
                 let Some(kind) = service.kind else {
@@ -486,20 +493,67 @@ fn resolve(file: Option<File>, existing: &[ServiceRow], built: &[BuiltService]) 
                 };
                 service.resolve(name, kind).map_err(|e| e.detail)?;
                 let root = service.root.clone().unwrap_or_else(|| ".".to_owned());
-                out.create.push((name.clone(), kind, root, service.config.clone(), service.keys.clone()));
+                out.create.push((name.clone(), kind, root, service.config.clone(), keys_of(service)));
             }
         }
     }
-    // A service the file no longer lists keeps its definition, without the
-    // keys the file had set.
+    // One that it does not list has only what somebody has set by hand.
     for row in existing.iter().filter(|r| !r.config_keys_from_file.is_empty()) {
         if !file.services.contains_key(&row.name) {
             let merged =
                 merge(&ServiceConfig::from_stored(&row.config), &row.config_keys_from_file, &ServiceConfig::default());
-            out.update.push((row.id, row.root.clone(), merged, Vec::new()));
+            out.update.push((row.id, root_by_hand(row), merged, Vec::new()));
         }
     }
     Ok(out)
+}
+
+/// What a file sets of a service, its folder too.
+fn keys_of(service: &config::FileService) -> Vec<String> {
+    let mut keys = service.keys.clone();
+    keys.extend(service.root.iter().map(|_| "root".to_owned()));
+    keys.sort_unstable();
+    keys
+}
+
+/// The project's definitions are what runs in production: those of the services there take the file of the version that
+/// is live now. One that production does not have takes it from any version whose file names it, and there it never
+/// replaces what somebody has set by hand. A version that is back, or starts again, changes nothing, and neither does
+/// one that no longer fits.
+pub async fn define(conn: &mut PgConnection, env: &EnvRow, d: &DeploymentRow) -> AppResult<()> {
+    if d.source_kind.as_deref().is_some_and(|kind| kind != PROMOTE_KIND) {
+        return Ok(());
+    }
+    let Some(text) = repo::compute::file_of_deployment(&mut *conn, d.id).await? else { return Ok(()) };
+    let rows = repo::compute::lock_services(&mut *conn, env.project_id).await?;
+    let in_production = repo::compute::services_in_production(&mut *conn, env.project_id).await?;
+    let Ok(file) = config::parse_file(&text) else { return Ok(()) };
+    let named: Vec<String> = file.services.keys().cloned().collect();
+    let Ok(resolved) = resolve(Some(file), &rows, &[]) else { return Ok(()) };
+    for (id, root, config, keys) in &resolved.update {
+        let Some(row) = rows.iter().find(|row| row.id == *id) else { continue };
+        let (is_named, is_there) = (named.contains(&row.name), in_production.contains(id));
+        let by_hand = |key: &String| {
+            let is_set = if key == "root" { row.root != "." } else { row.config.get(key).is_some() };
+            is_set && !row.config_keys_from_file.contains(key)
+        };
+        let follows = match env.kind {
+            EnvironmentKind::Production => is_named || is_there,
+            _ => is_named && !is_there && row.made_by != ServiceMaker::Person && !keys.iter().any(by_hand),
+        };
+        if !follows {
+            continue;
+        }
+        // From here on it goes when the file does not name it any more.
+        if is_named && env.kind == EnvironmentKind::Production && row.made_by == ServiceMaker::Build {
+            repo::compute::take_into_file(&mut *conn, *id).await?;
+        }
+        let config = config.to_stored();
+        if (root, &config, keys) != (&row.root, &row.config, &row.config_keys_from_file) {
+            repo::compute::update_service(&mut *conn, *id, root, &config, keys).await?;
+        }
+    }
+    Ok(())
 }
 
 /// `POST /v1/environments/{id}/deployments`.
@@ -725,7 +779,8 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
     // The file is strict: an unknown key fails the deployment and names it.
     let mut release_command = None;
     let parsed = match input.config.as_deref() {
-        None => Ok(None),
+        // The source of a build has none.
+        None => Ok(input.fill.is_some().then(File::default)),
         Some(text) => config::parse_file(text).map(Some).map_err(|e| e.detail),
     };
     let resolved = parsed.and_then(|file| {
@@ -796,12 +851,10 @@ async fn apply(state: &AppState, audit: &AuditCtx, environment_id: Uuid, input: 
                 let detail = format!("{file}an add-on of the project is called `{name}` already");
                 failure = Some(("config_invalid", detail));
             }
-            for (id, root, cfg, keys) in resolved.update.iter().filter(|_| failure.is_none()) {
-                if let Some(updated) =
-                    repo::compute::update_service(&mut *tx, *id, root, &cfg.to_stored(), keys).await?
-                    && let Some(slot) = existing.iter_mut().find(|s| s.id == *id)
-                {
-                    *slot = updated;
+            // This version has them so. The project has when it is live ([`define`]).
+            for (id, root, cfg, keys) in resolved.update {
+                if let Some(row) = existing.iter_mut().find(|s| s.id == id) {
+                    (row.root, row.config, row.config_keys_from_file) = (root, cfg.to_stored(), keys);
                 }
             }
             let made_by = if resolved.unnamed { ServiceMaker::Build } else { ServiceMaker::File };
@@ -1284,7 +1337,7 @@ pub async fn promote(state: &AppState, caller: &Caller, id: Uuid, req: PromoteRe
             env: &env,
             source_type: "deployment",
             source_deployment_id: Some(source.id),
-            source_kind: Some("promote"),
+            source_kind: Some(PROMOTE_KIND),
             app_source_id: source.app_source_id,
             lost_disks: Lost::Refused,
             git: source.git.clone(),

@@ -2178,11 +2178,11 @@ async fn service_definitions() {
         (&json!("node api.js"), &json!(4000))
     );
 
-    // A deployment's file updates the definition; what the file sets stays the file's.
-    let file = "[services.api]\nkind = \"api\"\nport = 5000\n";
+    // The file of what is live in production updates the definition; what the file sets stays the file's.
+    let file = "[services.api]\nkind = \"api\"\nroot = \"services/api\"\nport = 5000\n";
     c.released(prod, json!({ "api": image("api", 1) }), Some(file)).await;
     let got = app.get(&format!("/v1/services/{api}"), owner).await;
-    assert_eq!(got.body["config"]["port"], 5000);
+    assert_eq!((&got.body["root"], &got.body["config"]["port"]), (&json!("services/api"), &json!(5000)));
     assert_eq!(got.body["config"]["start"], "node api.js", "keys the file does not set keep their value");
     assert_eq!(got.body["config_keys_from_file"], json!(["port"]));
     let refused = app.patch(&format!("/v1/services/{api}"), owner, json!({ "config": { "port": 6000 } })).await;
@@ -2250,6 +2250,10 @@ async fn service_definitions() {
     let desired = c.desired(&c.node).await;
     let current = of_service(&desired, "api").into_iter().find(|i| i["spec"]["image"] == image("api", 3)).unwrap();
     assert_eq!(current["spec"]["env"]["OXARIUM_GIT_SHA"], "0123456789abcdef0123456789abcdef01234567");
+    // Images that come without a file say nothing about their services.
+    assert_eq!(current["spec"]["command"], json!(["/bin/sh", "-c", "node api.js"]));
+    let got = app.get(&format!("/v1/services/{api}"), owner).await;
+    assert_eq!((&got.body["root"], &got.body["config"]["port"]), (&json!("services/api"), &json!(5000)));
 
     // Ten services per project.
     for i in 0..9 {
