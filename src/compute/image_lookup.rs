@@ -105,6 +105,11 @@ impl ImageRef {
         &self.repository
     }
 
+    /// The one that it names itself.
+    pub fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
+    }
+
     /// Without its tag and its digest.
     fn name(&self) -> String {
         format!("{}/{}", self.host, self.repository)

@@ -543,11 +543,9 @@ async fn only_what_is_right_is_taken() {
 
 #[tokio::test]
 async fn one_without_a_name_has_the_image_of_the_server() {
-    let web = FakeWeb::start().await;
-    web.on(registry);
-    let named = format!("{}/oxarium/sandbox@{}", web.host, digest(&image("oxarium/sandbox").0));
-    let env = [("SANDBOX_IMAGE", &*named), ("OUTBOUND_ALLOW_HOSTS", &web.host), ("APPS_CATALOG_URL", "off")];
-    let s = Site::with(&env).await;
+    // No registry has this name: the release says which image it is, and nobody else is asked.
+    let named = format!("registry.invalid/oxarium/sandbox@{}", digest(&image("oxarium/sandbox").0));
+    let s = Site::with(&[("SANDBOX_IMAGE", &named), ("APPS_CATALOG_URL", "off")]).await;
     let (app, owner) = (&s.server.app, &s.server.owner.auth);
     let r = app.post(&format!("/v1/environments/{}/sandboxes", s.staging), owner, json!({ "wait_s": 0 })).await;
     r.assert(StatusCode::CREATED, "");

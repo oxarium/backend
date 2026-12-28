@@ -64,7 +64,10 @@ pub async fn find(state: &AppState, whose: &Whose<'_>, named: Option<&str>) -> A
         return Err(AppError::field("image", "required"));
     };
     let image = ImageRef::parse(name).ok_or_else(|| AppError::field("image", "invalid_format"))?;
-    let (digest, bytes) = if compute.registry_host.as_deref() == Some(image.host()) {
+    let (digest, bytes) = if let (None, Some(digest)) = (named, image.digest()) {
+        // The release says which one it is, so no registry has to answer before a server's first sandbox is made.
+        (digest.to_owned(), 0)
+    } else if compute.registry_host.as_deref() == Some(image.host()) {
         own(state, whose, &image).await?
     } else if state.config.former().any(|was| was.registry.as_deref() == Some(image.host())) {
         // The registry had that name once. Whoever has it now would be sent what opens the one that we have.
