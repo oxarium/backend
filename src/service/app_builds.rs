@@ -13,11 +13,13 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
+use crate::apps::containers::of_its_own;
 use crate::apps::images::{Images, Made, MadeImage};
 use crate::apps::repository::{self, Choice, Chosen, Counts, Given, Wish};
 use crate::apps::source::{self, Draft, Source, SourceImage};
 use crate::apps::views::Space;
 use crate::compute::builds::{compose_file, show};
+use crate::compute::controller::has_run_before;
 use crate::compute::model::{DeploymentNeeds, NeededVariable, SourceInput};
 use crate::compute::{config, spec};
 use crate::domain::EnvironmentKind;
@@ -236,6 +238,68 @@ pub async fn refused(conn: &mut PgConnection, state: &AppState, d: &DeploymentRo
     let Some((token, runs, mut chosen)) = wished(&mut *conn, state, d).await? else { return Ok(()) };
     chosen.wishes.remove(&token);
     put(conn, state, d.project_id, &runs, &chosen).await
+}
+
+/// What a yes to a deployment is for beside its images, in words: the commands that run before its services start, and
+/// how the file runs from then on when an API token wants something else. Names of values, and none of the values.
+pub async fn in_words(conn: &mut PgConnection, state: &AppState, d: &DeploymentRow) -> AppResult<Vec<String>> {
+    let Some(row) = repo::apps::source_of(&mut *conn, d.id).await? else { return Ok(Vec::new()) };
+    let source = Source::open(&state.keyring, &row)?;
+    let mut said = Vec::new();
+    if !has_run_before(&mut *conn, d).await? {
+        let sealed = repo::compute::sealed_variables(&mut *conn, d.environment_id).await?;
+        let kept = spec::open_variables(state, d.environment_id, sealed)?;
+        let given = source.pending.iter().map(|(name, value)| (name.clone(), value.as_str().into()));
+        let kept = kept.into_iter().map(|(name, value)| (name, value.into())).chain(given).collect();
+        let draft = Draft { kept, ..source.draft(row.slug.is_some()).0 };
+        let release = draft.plan().map(|plan| plan.release).unwrap_or_default();
+        said.extend(release.iter().map(|one| format!("runs `{}` before {} starts", one.command, one.service)));
+    }
+    if !of_its_own(d) {
+        return Ok(said);
+    }
+    let mut with = Vec::new();
+    let runs = repo::apps::compose_file_of(&mut *conn, d.project_id).await?;
+    if let (Some(repository), Some(runs)) = (&source.repository, runs)
+        && repository.file != runs
+    {
+        with.push(format!("{} in place of {runs}", repository.file));
+    }
+    if let Some(wish) = &source.wish {
+        with.extend(wish.settings.iter().flat_map(|settings| settings_in_words(settings)));
+        let place = |ours: bool| if ours { "the server's Postgres" } else { "a container of its own" };
+        with.extend(wish.managed.iter().map(|(service, ours)| format!("{service} in {}", place(*ours))));
+    }
+    if !source.pending.is_empty() {
+        let names: Vec<&str> = source.pending.keys().map(String::as_str).collect();
+        with.push(format!("values for {}", names.join(", ")));
+    }
+    if !with.is_empty() {
+        said.push(format!("from now on with {}", with.join(", ")));
+    }
+    Ok(said)
+}
+
+/// What settings change. Of those that only tell something the names are enough, and there may be a password in them.
+fn settings_in_words(settings: &str) -> Vec<String> {
+    let Ok(Value::Object(all)) = serde_json::from_str(settings) else { return Vec::new() };
+    let mut said = Vec::new();
+    if let Some(web) = all.get("web").and_then(Value::as_array) {
+        let of = |web: &Value| Some(format!("{} (port {})", web["service"].as_str()?, web["port"]));
+        let web: Vec<String> = web.iter().filter_map(of).collect();
+        let none = web.is_empty();
+        said.push(if none { "no address".to_owned() } else { format!("an address for {}", web.join(" and ")) });
+    }
+    said.extend(all.get("memory").map(|memory| format!("{memory} MiB of memory")));
+    if all.get("release").and_then(Value::as_object).is_some_and(|commands| commands.is_empty()) {
+        said.push("nothing that runs before its services start".to_owned());
+    }
+    let told = |key: &&str| !matches!(*key, "$schema" | "web" | "memory" | "release");
+    let names: Vec<&str> = all.keys().map(String::as_str).filter(told).collect();
+    if !names.is_empty() {
+        said.push(format!("settings for {}", names.join(" and ")));
+    }
+    said
 }
 
 /// The token that asked for a deployment, the file that its project runs, and what has been said about that. None: this

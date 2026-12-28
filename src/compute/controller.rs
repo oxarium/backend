@@ -1077,16 +1077,32 @@ async fn request_approval(
 ) -> AppResult<()> {
     let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
     let files = repo::compute::deployment_file_count(&mut *conn, d.id).await?;
+    // What runs once before a service has the image of that one.
+    let of_a_service = |s: &&DeploymentServiceRow| {
+        ServiceConfig::from_stored(&s.config).compose.is_none_or(|compose| compose.before.is_none())
+    };
     let images: Vec<String> = services
         .iter()
+        .filter(of_a_service)
         .map(|s| {
             let digest = s.image.as_deref().and_then(|i| i.rsplit_once("@sha256:")).map(|(_, d)| d).unwrap_or_default();
             format!("{} sha256:{}", s.service_name, digest.chars().take(12).collect::<String>())
         })
         .collect();
-    let mut detail = format!("Deployment #{} to {}: {}", d.number, world.env.name, images.join(", "));
-    if let Some(sha) = d.git_sha() {
-        detail.push_str(&format!("; commit {}", sha.chars().take(12).collect::<String>()));
+    // Of a long text only the beginning is shown: the images are the last thing in it.
+    let mut said: Vec<String> = Vec::new();
+    if d.app_source_id.is_some()
+        && let Some(what) = backups::none_before(conn, d).await?
+    {
+        let them = if what == "database" { "it" } else { "them" };
+        said.push(format!("without a backup of its {what} first: there is no way back to what is in {them} now"));
+    }
+    if backups::begins_empty(conn, d).await? {
+        let owner = if d.app_source_id.is_some() { ": whoever opens it first owns it" } else { "" };
+        said.push(format!("with empty disks, because its own went with a lost server{owner}"));
+    }
+    if d.app_source_id.is_some() {
+        said.extend(app_builds::in_words(conn, state, d).await?);
     }
     let pending: Vec<String> = repo::migrations::planned_files(&mut *conn, d.id)
         .await?
@@ -1094,30 +1110,21 @@ async fn request_approval(
         .map(|(name, destructive)| if destructive { format!("{name} (destructive)") } else { name })
         .collect();
     if !pending.is_empty() {
-        detail.push_str(&format!("; migrations: {}", pending.join(", ")));
+        said.push(format!("migrations: {}", pending.join(", ")));
     } else if files > 0 {
-        detail.push_str("; no pending migrations");
+        said.push("no pending migrations".to_owned());
     }
     if let Some(wants) = d.wants.as_ref() {
         let made = needs::will_make(conn, state, &world.env, d, &wants.0).await?;
         if !made.is_empty() {
-            detail.push_str(&format!("; makes what the project needs: {}", made.join(", ")));
+            said.push(format!("makes what the project needs: {}", made.join(", ")));
         }
     }
-    if d.app_source_id.is_some()
-        && let Some(what) = backups::none_before(conn, d).await?
-    {
-        let them = if what == "database" { "it" } else { "them" };
-        detail.push_str(&format!(
-            "; without a backup of its {what} first: there is no way back to what is in {them} now"
-        ));
+    if let Some(sha) = d.git_sha() {
+        said.push(format!("commit {}", sha.chars().take(12).collect::<String>()));
     }
-    if backups::begins_empty(conn, d).await? {
-        detail.push_str("; with empty disks, because its own went with a lost server");
-        if d.app_source_id.is_some() {
-            detail.push_str(": whoever opens it first owns it");
-        }
-    }
+    said.push(images.join(", "));
+    let detail = format!("Deployment #{} to {}: {}", d.number, world.env.name, said.join("; "));
     let requested_by = d.created_by();
     let approval = repo::approvals::insert(
         conn,
@@ -1136,8 +1143,8 @@ async fn request_approval(
             compute: Some(repo::approvals::ComputeTarget {
                 deployment_id: Some(d.id),
                 service_id: None,
+                params: json!({ "deployment_id": d.id, "detail": detail }),
                 detail,
-                params: json!({ "deployment_id": d.id }),
                 fingerprint: None,
             }),
             billing: None,
@@ -1642,7 +1649,7 @@ async fn release_step(
 /// Whether this version has run here before, with the data that it finds now. Then there is nothing to do before its
 /// services start. What people do by hand they do for a new version: the tools of an old one often refuse tables that a
 /// later one has changed.
-async fn has_run_before(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<bool> {
+pub async fn has_run_before(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<bool> {
     if !matches!(d.source_kind.as_deref(), Some("rollback" | repo::compute::RESTART_KIND)) {
         return Ok(false);
     }
