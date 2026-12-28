@@ -213,6 +213,12 @@ pub struct Service {
     pub wave: usize,
     /// It runs once, to its end.
     pub job: bool,
+    /// Which service it runs before, by its name in the file. The file itself has nothing of it then ([`Release`]).
+    pub before: Option<String>,
+    /// Whose containers of the version before end before it starts, by their names in the file: those that write to a
+    /// disk of this job, in an app without a server for databases. Its tables are in a file there, and two containers
+    /// do not see each other's locks.
+    pub ends: Vec<String>,
     /// It is started again until it ends with code 0, and not after that. A job without it has one try; everything
     /// else without it is started again whatever its code is.
     pub on_failure: bool,
