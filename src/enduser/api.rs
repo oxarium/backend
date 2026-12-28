@@ -10,11 +10,13 @@
 //! A project only ever sees users who consented to it. Answers and errors
 //! are the control plane's: JSON and problem documents, `no-store`.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use http::HeaderMap;
 use http::request::Parts;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -52,31 +54,28 @@ pub fn routes() -> Router<AppState> {
 
 // ------------------------------------------------------------ secret keys
 
-/// The environment of the request's secret key (`Authorization: Bearer
-/// oxs_…`), when the key is that environment's own, and not sent by a
-/// browser. Any other is answered like an unknown one. Every server API asks
-/// for it, also billing's and the events'.
+/// The secret key that a request brings (`Authorization: Bearer oxs_…`).
+pub fn secret_key(headers: &HeaderMap) -> Option<&str> {
+    crate::http::extract::bearer(headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key))
+}
+
+/// A request's secret key, looked up.
 ///
 /// Keys are looked up by their SHA-256, so no comparison of the secret
 /// itself can leak timing; failures count against the address like `/token`
 /// failures (30 a minute, then `429` for a minute).
-pub struct ServerKey(pub Arc<SecretKeyOwner>);
+pub struct SentKey {
+    /// `None`: there is no such key, or none was sent.
+    pub owner: Option<Arc<SecretKeyOwner>>,
+    ip: IpAddr,
+    blocked: bool,
+}
 
-impl FromRequestParts<AppState> for ServerKey {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let api = parts.extensions.get::<ApiHost>().cloned().ok_or_else(AppError::not_found)?;
+impl SentKey {
+    pub async fn of(state: &AppState, parts: &Parts) -> AppResult<Self> {
         let ip = address_key(crate::http::extract::client_ip(parts, state));
-        let key =
-            crate::http::extract::bearer(&parts.headers).and_then(Result::ok).filter(|key| looks_like_secret_key(key));
-        // A page has no key to send (one it did send never gets here): it
-        // guesses nothing, so nothing is counted.
-        if browser_key::from_browser(&parts.headers) {
-            return Err(AppError::unauthenticated());
-        }
         let blocked = state.enduser.limits.token_blocked(ip);
-        let found = match key {
+        let owner = match secret_key(&parts.headers) {
             // A blocked address: a key the cache knows goes on (an app's
             // server speaks for many people); anything else is refused at
             // no database.
@@ -84,14 +83,38 @@ impl FromRequestParts<AppState> for ServerKey {
             Some(key) => key_owner(state, key).await?,
             None => None,
         };
-        match found.filter(|owner| api.owns(owner)) {
-            Some(owner) => Ok(ServerKey(owner)),
-            None if blocked => Err(AppError::rate_limited(60)),
-            None => {
-                state.enduser.limits.token_failed(ip);
-                Err(AppError::unauthenticated())
-            }
+        Ok(Self { owner, ip, blocked })
+    }
+
+    /// The answer to a key that opens nothing here, whether there is one like it or not.
+    pub fn refused(&self, state: &AppState) -> AppError {
+        if self.blocked {
+            return AppError::rate_limited(60);
         }
+        state.enduser.limits.token_failed(self.ip);
+        AppError::unauthenticated()
+    }
+}
+
+/// The environment of the request's secret key, when the key is that
+/// environment's own, and not sent by a browser. Any other is answered like
+/// an unknown one ([`SentKey`]). Every server API asks for it, also
+/// billing's and the events'.
+pub struct ServerKey(pub Arc<SecretKeyOwner>);
+
+impl FromRequestParts<AppState> for ServerKey {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let api = parts.extensions.get::<ApiHost>().cloned().ok_or_else(AppError::not_found)?;
+        // A page has no key to send (one it did send never gets here): it
+        // guesses nothing, so nothing is counted.
+        if browser_key::from_browser(&parts.headers) {
+            return Err(AppError::unauthenticated());
+        }
+        let sent = SentKey::of(state, parts).await?;
+        let own = sent.owner.as_ref().filter(|owner| api.owns(owner));
+        own.map(|owner| ServerKey(owner.clone())).ok_or_else(|| sent.refused(state))
     }
 }
 

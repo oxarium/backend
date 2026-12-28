@@ -1,4 +1,5 @@
-//! Sandboxes (contract sandboxes.md, openapi.yaml tag `sandboxes`).
+//! Sandboxes (contract sandboxes.md, openapi.yaml tag `sandboxes`), for the console and for a project's own code, whose
+//! paths name no environment.
 
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
@@ -8,6 +9,7 @@ use axum::response::Response;
 use axum::{Extension, Json};
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::error::AppResult;
 use crate::http::extract::{ApiJson, By};
@@ -25,14 +27,19 @@ use crate::service::terminals::At;
 use crate::state::AppState;
 use crate::validation::Page;
 
+/// The environment that a path names, if it does.
+fn named(environment_id: Option<Path<String>>) -> AppResult<Option<Uuid>> {
+    environment_id.map(|Path(id)| path_id(&id)).transpose()
+}
+
 /// `GET /v1/environments/{environment_id}/sandboxes`
 pub async fn list(
     State(state): State<AppState>,
     By(who): By,
-    Path(environment_id): Path<String>,
+    environment_id: Option<Path<String>>,
     Query(query): Query<Vec<(String, String)>>,
 ) -> AppResult<Json<Page<Sandbox>>> {
-    sandboxes::list(&state, &who, Some(path_id(&environment_id)?), &query).await.map(Json)
+    sandboxes::list(&state, &who, named(environment_id)?, &query).await.map(Json)
 }
 
 /// `POST /v1/environments/{environment_id}/sandboxes`
@@ -40,11 +47,10 @@ pub async fn create(
     State(state): State<AppState>,
     By(who): By,
     slot: Option<Extension<Slot>>,
-    Path(environment_id): Path<String>,
+    environment_id: Option<Path<String>>,
     ApiJson(request): ApiJson<CreateRequest>,
 ) -> AppResult<(StatusCode, Json<Sandbox>)> {
-    let environment_id = Some(path_id(&environment_id)?);
-    let sandbox = sandboxes::create(&state, &who, environment_id, request, slot.as_deref()).await?;
+    let sandbox = sandboxes::create(&state, &who, named(environment_id)?, request, slot.as_deref()).await?;
     Ok((StatusCode::CREATED, Json(sandbox)))
 }
 
@@ -53,10 +59,10 @@ pub async fn run(
     State(state): State<AppState>,
     By(who): By,
     slot: Option<Extension<Slot>>,
-    Path(environment_id): Path<String>,
+    environment_id: Option<Path<String>>,
     ApiJson(request): ApiJson<RunRequest>,
 ) -> AppResult<Response> {
-    sandbox_runs::run(&state, &who, Some(path_id(&environment_id)?), request, slot.as_deref()).await
+    sandbox_runs::run(&state, &who, named(environment_id)?, request, slot.as_deref()).await
 }
 
 /// `GET /v1/sandboxes/{sandbox_id}`

@@ -395,8 +395,6 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/projects/{project_id}/app/restore", post(app_backups::restore).delete(app_backups::undo))
         .route("/v1/projects/{project_id}/app/volumes/{volume_id}", delete(apps::delete_volume))
         .route("/v1/addons/{addon_id}/variables/reveal", post(addons::reveal))
-        .route("/v1/sandboxes/{sandbox_id}", get(sandboxes::get).delete(sandboxes::end))
-        .route("/v1/sandboxes/{sandbox_id}/extend", post(sandboxes::extend))
         .route(
             "/v1/addons/{addon_id}/backups",
             get(app_backups::list).post(app_backups::back_up).patch(app_backups::change),
@@ -538,19 +536,7 @@ fn long_routes() -> Router<AppState> {
             "/v1/environments/{environment_id}/sandboxes/run",
             post(sandboxes::run).layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
         )
-        .route(
-            "/v1/sandboxes/{sandbox_id}/commands",
-            post(sandboxes::run_command).layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/sandboxes/{sandbox_id}/commands/{command_id}",
-            get(sandboxes::command).delete(sandboxes::end_command),
-        )
-        .route("/v1/sandboxes/{sandbox_id}/terminal", get(sandboxes::terminal))
-        .route(
-            "/v1/sandboxes/{sandbox_id}/files",
-            get(sandboxes::get_file).put(sandboxes::put_file).delete(sandboxes::delete_file),
-        )
+        .merge(one_sandbox())
         // The images of a compose file are looked up at their registries.
         .route(
             "/v1/workspaces/{workspace_id}/apps/check",
@@ -588,6 +574,39 @@ fn long_routes() -> Router<AppState> {
             "/v1/databases/{database_id}/migrations/plan",
             post(databases::plan_migrations).layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
         )
+}
+
+/// Everything there is about a sandbox that somebody has.
+fn one_sandbox() -> Router<AppState> {
+    Router::new()
+        .route("/v1/sandboxes/{sandbox_id}", get(sandboxes::get).delete(sandboxes::end))
+        .route("/v1/sandboxes/{sandbox_id}/extend", post(sandboxes::extend))
+        .route(
+            "/v1/sandboxes/{sandbox_id}/commands",
+            post(sandboxes::run_command).layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/sandboxes/{sandbox_id}/commands/{command_id}",
+            get(sandboxes::command).delete(sandboxes::end_command),
+        )
+        .route("/v1/sandboxes/{sandbox_id}/terminal", get(sandboxes::terminal))
+        .route(
+            "/v1/sandboxes/{sandbox_id}/files",
+            get(sandboxes::get_file).put(sandboxes::put_file).delete(sandboxes::delete_file),
+        )
+}
+
+/// The same for a project's own code ([`crate::enduser::sandboxes`]). It names no environment: it has one.
+pub(crate) fn sandboxes_of_apps() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/sandboxes",
+            get(sandboxes::list).post(sandboxes::create).layer(DefaultBodyLimit::max(SANDBOX_BODY_LIMIT)),
+        )
+        .route("/v1/sandboxes/run", post(sandboxes::run).layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)))
+        .merge(one_sandbox())
+        .layer(from_fn_with_state(to_end::Deadline(LONG_TIMEOUT), to_end::deadline))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
 /// Builds the application with its full middleware stack.
