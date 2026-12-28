@@ -2429,6 +2429,49 @@ async fn a_service_that_never_ran_can_be_deleted() {
     c.settle().await;
 }
 
+/// In one step a service stops wherever it runs, and is no longer part of the project.
+#[tokio::test]
+async fn a_service_is_deleted_everywhere() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let staging = app.create_environment(owner, project, "staging").await;
+    let images = json!({ "web": image("web", 1), "api": image("api", 1), "jobs": image("jobs", 1) });
+    for environment in [prod, staging] {
+        c.released(environment, images.clone(), Some(WEB_API_JOBS)).await;
+    }
+    let api = c.runtime(prod, "api").await["service_id"].clone();
+    let path = format!("/v1/services/{}", api.as_str().unwrap());
+    let everywhere = json!({ "confirm_name": "api", "everywhere": true });
+    app.delete_json(&path, owner, json!({ "confirm_name": "api" })).await.assert(StatusCode::CONFLICT, "conflict");
+    let wrong = json!({ "confirm_name": "web", "everywhere": true });
+    app.delete_json(&path, owner, wrong).await.assert(StatusCode::UNPROCESSABLE_ENTITY, "confirmation_mismatch");
+    let (_, token) = app.create_token(owner, c.owner.workspace_id, &["deployments:write"], None).await;
+    app.delete_json(&path, &token, everywhere.clone()).await.assert(StatusCode::FORBIDDEN, "");
+
+    // Not while a deployment with it is under way: nothing stops then.
+    let id = uuid_at(&c.deploy(owner, staging, images, Some(WEB_API_JOBS)).await.body, "/id");
+    let r = app.delete_json(&path, owner, everywhere.clone()).await;
+    r.assert(StatusCode::CONFLICT, "conflict");
+    assert!(r.text.contains("A deployment with the service is under way"), "{}", r.text);
+    assert_eq!((c.runtimes(prod).await.len(), c.runtimes(staging).await.len()), (3, 3));
+    assert_eq!(c.finish(id).await["status"], "ready");
+
+    app.delete_json(&path, owner, everywhere).await.assert(StatusCode::NO_CONTENT, "");
+    assert!(of_service(&c.desired(&c.node).await, "api").is_empty());
+    let routes = c.router.snapshot().await;
+    for environment in [prod, staging] {
+        let left: Vec<Value> = c.runtimes(environment).await.iter().map(|r| r["service_name"].clone()).collect();
+        assert_eq!(left, ["jobs", "web"]);
+        assert!(routes.internal(environment, "api").is_none() && routes.internal(environment, "web").is_some());
+    }
+    app.get(&path, owner).await.assert(StatusCode::NOT_FOUND, "not_found");
+    let audit = app.get(&format!("/v1/workspaces/{}/audit", c.owner.workspace_id), owner).await;
+    let actions: Vec<&Value> = audit.body["data"].as_array().unwrap().iter().map(|event| &event["action"]).collect();
+    assert_eq!(actions[..3], ["service.deleted", "service.removed", "service.removed"]);
+    c.settle().await;
+}
+
 /// The whole "Permissions and approvals" table that this slice serves.
 #[tokio::test]
 async fn permissions() {

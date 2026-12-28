@@ -370,6 +370,17 @@ pub async fn delete_unused_services(
     .await
 }
 
+/// The environments that have the service, in id order. Whoever takes it out of them has locked those of its project.
+pub async fn environments_with(db: impl PgExecutor<'_>, service_id: Uuid) -> Result<Vec<EnvRow>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        env_select!(),
+        "WHERE e.id IN (SELECT environment_id FROM service_runtimes WHERE service_id = $1) ORDER BY e.id"
+    ))
+    .bind(service_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Whether the service runs in an environment, or a deployment with it is under way. One whose deployments have all
 /// failed or were refused runs nowhere.
 pub async fn is_in_use(db: impl PgExecutor<'_>, service_id: Uuid) -> Result<bool, sqlx::Error> {
