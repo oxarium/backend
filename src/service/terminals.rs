@@ -14,7 +14,7 @@ use crate::compute::exec::{Coming, NoStream};
 use crate::compute::model::StartTerminal;
 use crate::compute::terminal::{Client, End, LAST_OUTPUT, LAST_WORD, Stream, join};
 use crate::compute::{ensure_enabled, exec};
-use crate::db::tunnel::{PER_ACTOR, Slot};
+use crate::db::tunnel::Slot;
 use crate::error::{AppError, AppResult};
 use crate::http::to_end;
 use crate::principal::{Caller, Principal};
@@ -22,7 +22,8 @@ use crate::repo;
 use crate::repo::compute::EnvRow;
 use crate::service::commands::{Asked, Going, admit, refusal, send, service_of, target_of};
 use crate::service::compute::{compute_access, token_on_production};
-use crate::service::{AuditCtx, auth, sandbox_commands, sandboxes};
+use crate::service::sandboxes::{self, Who};
+use crate::service::{AuditCtx, auth, sandbox_commands};
 use crate::state::AppState;
 
 /// While this process stops, a client hears of it, but is not waited for.
@@ -44,50 +45,54 @@ pub enum At {
 
 /// A client that has asked for a terminal.
 pub struct Opening {
-    pub caller: Caller,
-    pub audit: AuditCtx,
+    pub who: Who,
+    /// `None`: a project's own code.
+    pub audit: Option<AuditCtx>,
     pub at: At,
-    /// `Err`: this person or token has as many open as they may, and a place to read that.
+    /// `Err`: they have as many open as they may, and a place to read that.
     pub place: Result<Slot, Slot>,
     pub request_id: String,
 }
 
-/// Whether the caller can see this service or this sandbox at all.
-pub async fn visible(state: &AppState, caller: &Caller, at: At) -> AppResult<()> {
+/// Whether they can see this service or this sandbox at all.
+pub async fn visible(state: &AppState, who: &Who, at: At) -> AppResult<()> {
     match at {
         At::Service { environment_id, service_id } => {
-            let (env, _) = compute_access(state, caller, environment_id, Some(service_id)).await?;
+            let (env, _) = compute_access(state, who.caller()?, environment_id, Some(service_id)).await?;
             let there = repo::compute::runtime(&state.db, env.id, service_id).await?;
             there.map(|_| ()).ok_or_else(AppError::not_found)
         }
-        At::Sandbox(id) => sandboxes::visible(state, caller, id).await,
+        At::Sandbox(id) => sandboxes::visible(state, who, id).await,
     }
 }
 
-/// Whether the caller may have a terminal there. That is asked again as long as it is open.
-async fn allowed(state: &AppState, caller: &Caller, at: At) -> AppResult<()> {
+/// Whether they may have a terminal there. That is asked again as long as it is open.
+async fn allowed(state: &AppState, who: &Who, at: At) -> AppResult<()> {
     match at {
         At::Service { environment_id, service_id } => {
-            allowed_in(state, caller, environment_id, service_id).await.map(|_| ())
+            allowed_in(state, who, environment_id, service_id).await.map(|_| ())
         }
         At::Sandbox(id) => {
-            has_second_factor(caller)?;
-            sandboxes::admitted(state, caller, id).await.map(|_| ())
+            has_second_factor(who)?;
+            sandboxes::admitted(state, who, id).await.map(|_| ())
         }
     }
 }
 
 /// The request is a `GET`, which every person may make without one.
-fn has_second_factor(caller: &Caller) -> AppResult<()> {
-    match &caller.principal {
-        Principal::Account(account) if account.mfa_required => Err(AppError::mfa_setup_required()),
+fn has_second_factor(who: &Who) -> AppResult<()> {
+    match who {
+        Who::Caller(Caller { principal: Principal::Account(account), .. }) if account.mfa_required => {
+            Err(AppError::mfa_setup_required())
+        }
         _ => Ok(()),
     }
 }
 
-async fn allowed_in(state: &AppState, caller: &Caller, environment_id: Uuid, service_id: Uuid) -> AppResult<EnvRow> {
+async fn allowed_in(state: &AppState, who: &Who, environment_id: Uuid, service_id: Uuid) -> AppResult<EnvRow> {
+    let caller = who.caller()?;
     let (env, access) = compute_access(state, caller, environment_id, Some(service_id)).await?;
-    has_second_factor(caller)?;
+    has_second_factor(who)?;
     admit(caller, &env, &access)?;
     if token_on_production(caller, env.kind) {
         return Err(AppError::forbidden().with_detail(
@@ -156,7 +161,7 @@ async fn refuse(state: &AppState, client: Client, refusal: &AppError, request_id
 /// `None`: the client has gone.
 async fn open(state: &AppState, opening: &Opening, client: &mut Client) -> Option<AppResult<Open>> {
     if opening.place.is_err() {
-        let why = format!("At most {PER_ACTOR} terminals may be open at once.");
+        let why = format!("At most {} terminals may be open at once.", opening.who.share().1);
         return Some(Err(AppError::rate_limited(60).with_detail(why)));
     }
     let start = tokio::select! {
@@ -180,14 +185,15 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
     let (environment_id, service_id) = match opening.at {
         At::Service { environment_id, service_id } => (environment_id, service_id),
         At::Sandbox(id) => {
-            has_second_factor(&opening.caller)?;
-            let of = sandboxes::enter(state, &opening.caller, id).await?;
+            has_second_factor(&opening.who)?;
+            let of = sandboxes::enter(state, &opening.who, id).await?;
             let open = expect(state, id, of.sandbox.node_id);
-            sandbox_commands::open(state, &of, &opening.audit, open.coming.id, start).await?;
+            sandbox_commands::open(state, &of, opening.audit.as_ref(), open.coming.id, start).await?;
             return Ok(open);
         }
     };
-    let env = allowed_in(state, &opening.caller, environment_id, service_id).await?;
+    let audit = opening.audit.as_ref().ok_or_else(AppError::not_found)?;
+    let env = allowed_in(state, &opening.who, environment_id, service_id).await?;
     ensure_enabled(state)?;
     let asked = Asked::terminal(start)?;
     state.limits.commands_workspace.check(&env.workspace_id)?;
@@ -196,7 +202,7 @@ async fn place(state: &AppState, opening: &Opening, start: StartTerminal) -> App
     let open = expect(state, target.id, target.node_id);
     let going = Going {
         id: open.coming.id,
-        audit: &opening.audit,
+        audit,
         env: &env,
         rt: &rt,
         target: &target,
@@ -269,10 +275,17 @@ async fn over(state: &AppState, opening: &Opening, open: &Open, every: Duration)
     }
 }
 
-/// Whether its server is there. An error: the caller may not have the terminal any longer, or nobody knows.
+/// Whether its server is there. An error: they may not have the terminal any longer, or nobody knows.
 async fn look(state: &AppState, opening: &Opening, node_id: Uuid) -> AppResult<bool> {
-    let caller = auth::renewed(state, &opening.caller).await?;
-    allowed(state, &caller, opening.at).await?;
+    let who = match &opening.who {
+        Who::Caller(caller) => Who::Caller(auth::renewed(state, caller).await?),
+        Who::App(app) => {
+            let of = repo::sandboxes::rules_of_key(&state.db, app.key_id).await?;
+            sandboxes::allowed(Some(of.ok_or_else(AppError::unauthenticated)?.rules), true)?;
+            opening.who.clone()
+        }
+    };
+    allowed(state, &who, opening.at).await?;
     Ok(repo::commands::answers(&state.db, node_id).await?)
 }
 

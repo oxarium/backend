@@ -2,6 +2,7 @@
 //! do what with it afterwards. What a server gets of one, and what its words mean, is in [`crate::sandboxes`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -11,6 +12,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::compute::exec::{self, Coming};
+use crate::db::tunnel::PER_ACTOR;
 use crate::domain::{EnvironmentKind, Scope};
 use crate::effects::Effects;
 use crate::error::{AppError, AppResult, ErrorCode, FieldError};
@@ -24,7 +26,7 @@ use crate::repo::compute::EnvRow;
 use crate::repo::sandboxes::{NewSandbox, Rules, SandboxRow, Server, Wanted, Which};
 use crate::sandboxes::images::{self, Image};
 use crate::sandboxes::numbers::{
-    CPU_MILLIS, CPU_USUAL_MILLIS, DISK_MB, DISK_USUAL_MB, FOLDER, LIFETIME_S, LIFETIME_USUAL_S, MEMORY_MB, MIB,
+    CPU_MILLIS, CPU_USUAL_MILLIS, DISK_MB, DISK_USUAL_MB, FOLDER, LIFETIME_S, LIFETIME_USUAL_S, MEMORY_MB, MIB, PER_APP,
 };
 use crate::sandboxes::servers::{self, Full};
 use crate::sandboxes::{self, spec};
@@ -252,6 +254,67 @@ pub(super) fn marked(v: &mut Validator, given: Option<BTreeMap<String, String>>)
 
 // ------------------------------------------------------------------ who may
 
+/// Whoever wants something of sandboxes.
+#[derive(Clone)]
+pub enum Who {
+    /// A person who is signed in, or an API token.
+    Caller(Caller),
+    /// A project's own code, which has come in at its address.
+    App(Arc<App>),
+}
+
+/// A project's own code, with the secret key of one of its environments.
+pub struct App {
+    pub env: EnvRow,
+    pub key_id: Uuid,
+}
+
+impl Who {
+    /// The person or token. Only they have what is no sandbox.
+    pub fn caller(&self) -> AppResult<&Caller> {
+        match self {
+            Self::Caller(caller) => Ok(caller),
+            Self::App(_) => Err(AppError::not_found()),
+        }
+    }
+
+    /// Who they are for the audit log. What a project's own code does is too much for it.
+    pub fn audit(&self) -> Option<AuditCtx> {
+        match self {
+            Self::Caller(caller) => Some(AuditCtx::from_caller(caller)),
+            Self::App(_) => None,
+        }
+    }
+
+    /// Whose files and terminals are counted together, and how many of each there may be at once.
+    pub fn share(&self) -> (Uuid, usize) {
+        match self {
+            Self::Caller(caller) => (caller.actor().id.unwrap_or_default(), PER_ACTOR),
+            Self::App(app) => (app.env.project_id, PER_APP),
+        }
+    }
+}
+
+/// The environment that somebody names, or the project's own code's own, if they may do this there, and whether they
+/// may have the images that the project has pushed here.
+pub(super) async fn environment_of(
+    state: &AppState,
+    who: &Who,
+    named: Option<Uuid>,
+    action: Action,
+) -> AppResult<(EnvRow, bool)> {
+    match (who, named) {
+        (Who::Caller(caller), Some(id)) => {
+            let (env, access) = compute_access(state, caller, id, None).await?;
+            access.require_in_project(action, env.project_id)?;
+            let own_images = access.require_in_project(Action::DeploymentWrite, env.project_id).is_ok();
+            Ok((env, own_images))
+        }
+        (Who::App(app), None) => Ok((app.env.clone(), false)),
+        _ => Err(AppError::not_found()),
+    }
+}
+
 /// Who wants one, and where.
 pub(super) struct Whose<'a> {
     pub env: &'a EnvRow,
@@ -261,8 +324,8 @@ pub(super) struct Whose<'a> {
     pub own_images: bool,
 }
 
-/// Whether the project has sandboxes for this caller now.
-fn allowed(rules: Option<Rules>, app: bool) -> AppResult<()> {
+/// Whether the project has sandboxes for people, or for its own code, now.
+pub(super) fn allowed(rules: Option<Rules>, app: bool) -> AppResult<()> {
     let rules = rules.ok_or_else(AppError::not_found)?;
     let why = match rules.sandboxes.as_str() {
         _ if rules.suspended => return Err(super::admin_console::project_suspended()),
@@ -308,12 +371,22 @@ pub(super) fn starting() -> AppError {
 pub(super) struct Found {
     pub sandbox: SandboxRow,
     pub env: EnvRow,
-    access: Access,
+    /// `None`: the project's own code, which may do everything with what it has made.
+    access: Option<Access>,
     own: bool,
 }
 
-/// The sandbox, if the caller may see it. For everybody else it is not there.
-async fn found(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
+/// The sandbox, if they may see it. For everybody else it is not there.
+async fn found(state: &AppState, who: &Who, id: Uuid) -> AppResult<Found> {
+    let caller = match who {
+        Who::Caller(caller) => caller,
+        Who::App(app) => {
+            let sandbox = sandboxes::look(state, id).await?;
+            let its = sandbox.filter(|sandbox| sandbox.environment_id == app.env.id && sandbox.is_by(None));
+            let sandbox = its.ok_or_else(AppError::not_found)?;
+            return Ok(Found { sandbox, env: app.env.clone(), access: None, own: true });
+        }
+    };
     // Whoever may do nothing with sandboxes hears the same, whether there is this one or not.
     if let Principal::Token(token) = &caller.principal
         && !token.scopes.contains(Scope::SandboxesRun)
@@ -328,22 +401,24 @@ async fn found(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> 
     let env = repo::compute::environment(&state.db, sandbox.environment_id).await?.ok_or_else(AppError::not_found)?;
     let access = access_in(state, caller, &env).await?;
     access.require_in_project(Action::SandboxRead, env.project_id)?;
-    Ok(Found { sandbox, env, access, own })
+    Ok(Found { sandbox, env, access: Some(access), own })
 }
 
 impl Found {
-    /// Whether the caller may do something with it.
+    /// Whether they may do something with it.
     fn admits(&self) -> AppResult<()> {
-        self.access.require_in_project(Action::SandboxRun, self.env.project_id)?;
+        let Some(access) = &self.access else { return Ok(()) };
+        access.require_in_project(Action::SandboxRun, self.env.project_id)?;
         if !self.own && self.env.kind == EnvironmentKind::Production {
-            self.access.require_in_project(Action::SandboxRunProduction, self.env.project_id)?;
+            access.require_in_project(Action::SandboxRunProduction, self.env.project_id)?;
         }
         Ok(())
     }
 
     /// Notes that somebody goes into one that they have not made, once for each of them.
-    pub async fn entered(&self, state: &AppState, audit: &AuditCtx) -> AppResult<()> {
-        let Some(who) = audit.actor.id.filter(|_| !self.own) else { return Ok(()) };
+    pub async fn entered(&self, state: &AppState, audit: Option<&AuditCtx>) -> AppResult<()> {
+        let Some(audit) = audit.filter(|_| !self.own) else { return Ok(()) };
+        let Some(who) = audit.actor.id else { return Ok(()) };
         let mut tx = state.db.begin().await?;
         if repo::sandboxes::entered(&mut *tx, self.sandbox.id, who).await? {
             let event = audit
@@ -366,29 +441,29 @@ impl Found {
     }
 }
 
-/// Whether the caller can see it at all.
-pub(super) async fn visible(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()> {
-    found(state, caller, id).await.map(|_| ())
+/// Whether they can see it at all.
+pub(super) async fn visible(state: &AppState, who: &Who, id: Uuid) -> AppResult<()> {
+    found(state, who, id).await.map(|_| ())
 }
 
-/// One that the caller may go into, for whoever asks that again and again as long as they are in there.
-pub(super) async fn admitted(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
-    let found = found(state, caller, id).await?;
+/// One that they may go into, for whoever asks that again and again as long as they are in there.
+pub(super) async fn admitted(state: &AppState, who: &Who, id: Uuid) -> AppResult<Found> {
+    let found = found(state, who, id).await?;
     found.admits()?;
     Ok(found)
 }
 
-/// One that the caller may go into, or might have as long as it lived.
-pub(super) async fn reach(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
-    let found = admitted(state, caller, id).await?;
+/// One that they may go into, or might have as long as it lived.
+pub(super) async fn reach(state: &AppState, who: &Who, id: Uuid) -> AppResult<Found> {
+    let found = admitted(state, who, id).await?;
     state.limits.sandbox_calls.check(&id)?;
     state.limits.sandbox_calls_project.check(&found.env.project_id)?;
     Ok(found)
 }
 
-/// One that the caller may go into: for a command, a terminal, a file or more time. It may be starting still.
-pub(super) async fn enter(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Found> {
-    let found = reach(state, caller, id).await?;
+/// One that they may go into: for a command, a terminal, a file or more time. It may be starting still.
+pub(super) async fn enter(state: &AppState, who: &Who, id: Uuid) -> AppResult<Found> {
+    let found = reach(state, who, id).await?;
     if found.sandbox.state == "ended" { Err(ended(&found.sandbox)) } else { Ok(found) }
 }
 
@@ -530,20 +605,19 @@ pub(super) async fn started(state: &AppState, sandbox: SandboxRow, until: Instan
     exec::news_of(state, id, sandbox, |s| s.state != "starting", || sandboxes::look(state, id), until, slot).await
 }
 
-/// `POST /v1/environments/{environment_id}/sandboxes`: makes one and waits a little for it to run.
+/// `POST /v1/environments/{environment_id}/sandboxes`: makes one and waits a little for it to run. An app names no
+/// environment.
 pub async fn create(
     state: &AppState,
-    caller: &Caller,
-    environment_id: Uuid,
+    who: &Who,
+    environment_id: Option<Uuid>,
     request: CreateRequest,
     slot: Option<&Slot>,
 ) -> AppResult<Sandbox> {
     let begun = Instant::now();
-    let (env, access) = compute_access(state, caller, environment_id, None).await?;
-    access.require_in_project(Action::SandboxRun, env.project_id)?;
-    let audit = AuditCtx::from_caller(caller);
-    let own_images = access.require_in_project(Action::DeploymentWrite, env.project_id).is_ok();
-    let whose = Whose { env: &env, audit: Some(&audit), own_images };
+    let (env, own_images) = environment_of(state, who, environment_id, Action::SandboxRun).await?;
+    let audit = who.audit();
+    let whose = Whose { env: &env, audit: audit.as_ref(), own_images };
     let offered = offered(state, &whose).await?;
     let (asked, wait) = Asked::of(request)?;
     let (sandbox, _) = make(state, &whose, &asked, &offered, begun, None).await?;
@@ -553,18 +627,23 @@ pub async fn create(
 
 // ------------------------------------------------------------------ what comes after
 
-/// `GET /v1/environments/{environment_id}/sandboxes`: the newest first. A token sees those that it has made itself.
+/// `GET /v1/environments/{environment_id}/sandboxes`: the newest first. A token sees those that it has made itself, and
+/// so does an app.
 pub async fn list(
     state: &AppState,
-    caller: &Caller,
-    environment_id: Uuid,
+    who: &Who,
+    environment_id: Option<Uuid>,
     query: &[(String, String)],
 ) -> AppResult<Page<Sandbox>> {
-    let (env, access) = compute_access(state, caller, environment_id, None).await?;
-    access.require_in_project(Action::SandboxRead, env.project_id)?;
+    let (env, _) = environment_of(state, who, environment_id, Action::SandboxRead).await?;
     let (page, mut wanted) = asked_for(query)?;
-    let actor = caller.actor();
-    wanted.made_by = caller.principal.is_token().then(|| (actor.kind.as_str(), actor.id));
+    wanted.made_by = match who {
+        Who::Caller(caller) => {
+            let actor = caller.actor();
+            caller.principal.is_token().then(|| (actor.kind.as_str(), actor.id))
+        }
+        Who::App(_) => Some(("app", None)),
+    };
     let rows = repo::sandboxes::list(&state.db, env.id, &wanted, page.before, page.fetch_limit()).await?;
     let Page { data, next_cursor } = Page::from_rows(rows, page, |s| s.id);
     Ok(Page { data: data.into_iter().map(view).collect(), next_cursor })
@@ -599,13 +678,13 @@ fn asked_for(query: &[(String, String)]) -> AppResult<(PageRequest, Wanted)> {
 }
 
 /// `GET /v1/sandboxes/{sandbox_id}`
-pub async fn get(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<Sandbox> {
-    Ok(view(found(state, caller, id).await?.sandbox))
+pub async fn get(state: &AppState, who: &Who, id: Uuid) -> AppResult<Sandbox> {
+    Ok(view(found(state, who, id).await?.sandbox))
 }
 
 /// `POST /v1/sandboxes/{sandbox_id}/extend`: more time from now on, up to a day after it has begun to run.
-pub async fn extend(state: &AppState, caller: &Caller, id: Uuid, request: ExtendRequest) -> AppResult<Sandbox> {
-    let of = enter(state, caller, id).await?;
+pub async fn extend(state: &AppState, who: &Who, id: Uuid, request: ExtendRequest) -> AppResult<Sandbox> {
+    let of = enter(state, who, id).await?;
     let mut v = Validator::new();
     if request.timeout_s.is_none() {
         v.error("timeout_s", "required");
@@ -615,7 +694,7 @@ pub async fn extend(state: &AppState, caller: &Caller, id: Uuid, request: Extend
     if of.sandbox.state == "starting" {
         return Err(starting());
     }
-    of.entered(state, &AuditCtx::from_caller(caller)).await?;
+    of.entered(state, who.audit().as_ref()).await?;
     let seconds = i32::try_from(timeout_s).map_err(AppError::internal)?;
     let sandbox = ends_later(state, (id, of.sandbox.node_id), seconds, false).await?;
     // Its time has been over since it was looked at.
@@ -645,15 +724,15 @@ pub(super) async fn ends_later(
 }
 
 /// `DELETE /v1/sandboxes/{sandbox_id}`: ends it at once, with everything in it. One that has ended stays as it is.
-pub async fn end(state: &AppState, caller: &Caller, id: Uuid) -> AppResult<()> {
-    let of = found(state, caller, id).await?;
+pub async fn end(state: &AppState, who: &Who, id: Uuid) -> AppResult<()> {
+    let of = found(state, who, id).await?;
     of.admits()?;
     if of.sandbox.state == "ended" {
         return Ok(());
     }
-    let audit = AuditCtx::from_caller(caller);
+    let audit = who.audit();
     let mut tx = state.db.begin().await?;
-    let effects = sandboxes::end(&mut tx, Which::One(id), "ended", None, Some(&audit)).await?;
+    let effects = sandboxes::end(&mut tx, Which::One(id), "ended", None, audit.as_ref()).await?;
     effects.commit(state, tx).await
 }
 

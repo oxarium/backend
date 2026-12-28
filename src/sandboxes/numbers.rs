@@ -26,6 +26,10 @@ pub const DISK_USUAL_MB: i64 = 1_024;
 pub const LIFETIME_S: RangeInclusive<i64> = 60..=86_400;
 pub const LIFETIME_USUAL_S: i64 = 900;
 
+/// So many files of a project's own code may be on their way at once, and so many terminals open: the people who use
+/// that app share them.
+pub const PER_APP: usize = 16;
+
 /// Processes and threads of each user in it (Q3).
 pub const PIDS: i64 = 512;
 /// Its connections to the outside: at once, and new ones a second (Q7).

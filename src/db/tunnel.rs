@@ -43,9 +43,14 @@ pub struct Slot {
 impl TunnelSlots {
     /// A slot, or `None` at the limit.
     pub fn acquire(&self, actor: Uuid) -> Option<Slot> {
+        self.acquire_of(actor, PER_ACTOR)
+    }
+
+    /// The same for one that may have `most`.
+    pub fn acquire_of(&self, actor: Uuid, most: usize) -> Option<Slot> {
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         let count = open.entry(actor).or_insert(0);
-        if *count >= PER_ACTOR {
+        if *count >= most {
             return None;
         }
         *count += 1;
