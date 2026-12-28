@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
+use crate::access::Beside;
 use crate::built::{Built, SERVICES_MAX};
 use crate::file::File;
 use crate::finding::{Code, Finding, Place, shown};
 use crate::gives::{self, Gift};
 use crate::guess;
 use crate::postgres::{self, Access};
+use crate::repository::{FromDockerfile, Repository};
 use crate::secret::Secret;
 use crate::service::{self, Start};
 use crate::settings::{Kind, Login, Settings, Source, Web, about};
@@ -46,12 +50,22 @@ pub struct Given<'g> {
     /// The same by the names of the services in the file, and it goes before the other: a restart keeps
     /// the images that a service has, whatever the file would call them today.
     pub images_of: &'g BTreeMap<String, Image>,
+    /// What lies beside the file. With it `build` counts, and so do the files that the compose file names.
+    pub repository: Option<&'g Repository>,
+    /// Names that have a value which is not known here.
+    pub hidden: &'g BTreeSet<String>,
 }
 
 impl Given<'_> {
+    /// What its Dockerfile says about a service.
+    pub(crate) fn dockerfile(&self, service: &service::Service) -> Option<&FromDockerfile> {
+        self.repository?.builds.get(&*service.name)
+    }
+
     pub(crate) fn image(&self, service: &service::Service) -> Option<&Image> {
         let by_text = || service.image.as_ref().and_then(|(text, _)| self.images.get(&**text));
-        self.images_of.get(&*service.name).or_else(by_text)
+        let built = || self.dockerfile(service).and_then(|from| from.config.as_ref());
+        self.images_of.get(&*service.name).or_else(built).or_else(by_text)
     }
 }
 
@@ -80,19 +94,25 @@ impl Default for Given<'_> {
 }
 
 /// What an image says about itself.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Image {
     /// Its `VOLUME`s.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
     /// The TCP ports that it exposes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
     /// Its `CMD`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<ImageHealth>,
 }
 
 /// The `HEALTHCHECK` of an image. Times are in nanoseconds, and 0 is none, as Docker writes them.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImageHealth {
     /// `CMD …`, `CMD-SHELL …` or `NONE`.
     pub test: Vec<String>,
@@ -364,21 +384,9 @@ impl Plan {
     /// Err: what Docker Compose would refuse as well.
     pub fn of(text: &str, given: &Given<'_>) -> Result<Self, Finding> {
         let tree = Tree::read(text)?;
-        let mut values = Values::new(given);
-        let file = File::read(&tree, &|name| values.value(name, false))?;
-        let shape = Shape::of(text, &file, given, &BTreeMap::new());
-        let first = shape.web.first().map(|web| web.service.as_str().into());
-        values.learn(&shape.services, first, &shape.names());
-
-        let mut errors = Vec::new();
-        let file = match File::read(&tree, &|name| values.value(name, true)) {
-            Ok(file) => file,
-            // An answer stands where it cannot: the file itself has been read already.
-            Err(finding) => {
-                errors.push(finding);
-                File::read(&tree, &|name| values.value(name, false))?
-            }
-        };
+        let files = files(&tree, given);
+        let Reading { file, mut values, refused } = Reading::of(text, &tree, given, files.as_ref())?;
+        let mut errors: Vec<Finding> = refused.into_iter().collect();
         let all = values.all();
         let mut shape = Shape::of(text, &file, given, &all);
         let names = shape.names();

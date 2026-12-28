@@ -21,6 +21,18 @@ pub enum Code {
     Capability,
     BuildNotHere,
     FileNotHere,
+    /// It lies outside of the repository that the file is in.
+    OutsideRepository,
+    /// The repository has no Dockerfile where the file says that there is one.
+    DockerfileMissing,
+    /// The Dockerfile has no stage with that name.
+    StageMissing,
+    /// The Dockerfile takes nothing out of the repository: there is nothing to run.
+    CodeMissing,
+    /// The repository has no such file.
+    FileMissing,
+    /// The repository has it, but it is too much for a service, or no text.
+    FileUnfit,
     ImageMissing,
     NotAllowed,
     NotManageable,
@@ -49,6 +61,12 @@ impl Code {
             Self::Capability => "capability",
             Self::BuildNotHere => "build_not_here",
             Self::FileNotHere => "file_not_here",
+            Self::OutsideRepository => "outside_repository",
+            Self::DockerfileMissing => "dockerfile_missing",
+            Self::StageMissing => "stage_missing",
+            Self::CodeMissing => "code_missing",
+            Self::FileMissing => "file_missing",
+            Self::FileUnfit => "file_unfit",
             Self::ImageMissing => "image_missing",
             Self::NotAllowed => "not_allowed",
             Self::NotManageable => "not_manageable",
