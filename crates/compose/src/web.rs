@@ -55,6 +55,55 @@ pub(crate) fn find(text: &str, services: &[&Service], images: Ports<'_>) -> Door
     Doors::default()
 }
 
+/// The names of services with the page that people open, the likeliest first.
+const PAGES: [&str; 10] = ["web", "app", "frontend", "www", "client", "ui", "site", "website", "webapp", "nginx"];
+
+/// The same for a file that builds its services out of a repository. Whoever wrote it has opened a port of each one that
+/// a browser talks to, so all of those get an address, and nobody is asked.
+pub(crate) fn of_a_repository(text: &str, services: &[&Service], images: Ports<'_>) -> Doors {
+    let opened = |service: &Service, own: bool| {
+        let ports = service.ports.iter().filter(|(port, _)| port.protocol == "tcp" && port.is_own() == own);
+        pages(ports.map(|(port, _)| port.container.0).collect())
+    };
+    // It answers at the server's own ports for the web.
+    let is_front = |service: &Service| {
+        let at = |port: &Port| port.host.is_some_and(|(first, _)| matches!(first, 80 | 443)) && !port.is_own();
+        service.ports.iter().any(|(port, _)| at(port))
+    };
+    let ports = |service: &Service| {
+        // A proxy that is led by labels takes the port of the image where they name none.
+        let of_the_image = if service.hosts.is_empty() { Vec::new() } else { pages(images(service)) };
+        let labelled = service.labelled.map_or(of_the_image, |port| vec![port]);
+        once(labelled.into_iter().chain(opened(service, false)).collect())
+    };
+    let is_built = |service: &Service| service.build.is_some() || service.is_built;
+    let first = |service: &Service, ports: Vec<u16>| {
+        ports.first().map(|port| Door { service: service.name.clone(), port: *port })
+    };
+    let able: Vec<&Service> = services.iter().copied().filter(|s| is_built(s) || is_front(s)).collect();
+    let mut web: Vec<Door> = able.iter().filter_map(|service| first(service, ports(service))).collect();
+    if web.is_empty() {
+        // Ports that only the server itself reaches are better than none.
+        web = able.iter().filter_map(|service| first(service, opened(service, true))).take(1).collect();
+    }
+    if web.is_empty() || !declared(text, services, images).is_empty() {
+        return find(text, services, images);
+    }
+    let is_one = |door: &Door, is: &dyn Fn(&Service) -> bool| services.iter().any(|s| s.name == door.service && is(s));
+    let of_the_server = web.iter().position(|door| is_one(door, &is_front));
+    let named = || PAGES.iter().find_map(|name| web.iter().position(|door| *door.service == **name));
+    let at = of_the_server.or_else(named).unwrap_or(0);
+    let own = web.remove(at);
+    web.insert(0, own);
+    let all = services.iter().flat_map(|service| {
+        let ports = once(ports(service).into_iter().chain(opened(service, true)).collect());
+        ports.into_iter().map(|port| Door { service: service.name.clone(), port })
+    });
+    let choices: Vec<Door> = all.collect();
+    let more = choices.iter().any(|door| !web.contains(door));
+    Doors { web, choices: if more { choices } else { Vec::new() }, unclear: false }
+}
+
 fn pick(found: Vec<(Arc<str>, Vec<u16>)>, ask: bool) -> Doors {
     let first =
         |(service, ports): &(Arc<str>, Vec<u16>)| Some(Door { service: service.clone(), port: *ports.first()? });

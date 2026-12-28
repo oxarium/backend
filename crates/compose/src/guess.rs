@@ -41,6 +41,11 @@ pub(crate) fn sets_a_password(variable: &str) -> bool {
     among(variable, PASSWORDS)
 }
 
+/// Whether a word of a name says that it is about a database.
+pub(crate) fn is_database(word: &str) -> bool {
+    among(word, DATABASES)
+}
+
 fn among(word: &str, words: &str) -> bool {
     words.split(' ').any(|w| w == word)
 }
