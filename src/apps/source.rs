@@ -3,16 +3,18 @@
 //! A file is planned when somebody looks at it, when it is installed or changed, and once more when
 //! its deployment begins: only then its addresses are known, and its variables may have changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use oxa_compose::{Code, Finding, Given, Image, ImageHealth, Plan, Reason, Role, Secret, Service, Settings};
+use oxa_compose::{
+    Code, Finding, Given, Image, ImageHealth, Plan, Reason, Repository, Role, Secret, Service, Settings,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::catalogue::ours;
 use crate::compute::config::{Compose, ServiceConfig, Until, Wait};
-use crate::compute::image_lookup::ImageConfig;
+use crate::compute::image_lookup::{self, ImageConfig};
 use crate::crypto::{Aad, Keyring, Sealed, fill_random};
 use crate::domain::ServiceKind;
 use crate::error::{AppError, AppResult};
@@ -33,6 +35,9 @@ pub struct Source {
     /// The `oxarium.json` beside it, as it was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
+    /// What lies beside a file in a repository, as the build has found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<Repository>,
     /// Where the data of each Postgres is, by the service's name in the file: null in the one that
     /// Oxarium provides, else in a container of its own, and why. That stays, also for a service that
     /// the file no longer has: one that comes back finds its data.
@@ -42,12 +47,15 @@ pub struct Source {
     /// What an API token gave for production. These become variables once a person has said yes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending: BTreeMap<String, String>,
+    /// Those of them that builds see from then on.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub for_builds: BTreeSet<String>,
 }
 
 /// An image as it was when somebody asked for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceImage {
-    /// Its name in the file, with every `${NAME}` filled in.
+    /// Its name in the file, with every `${NAME}` filled in. Empty: a build of the project has made it.
     pub text: String,
     /// The same with its digest: what a server pulls.
     pub image: String,
@@ -77,9 +85,21 @@ impl Source {
         self.databases.iter().map(|(service, reason)| (service.clone(), reason.as_ref().map(read))).collect()
     }
 
+    /// Whether it has this name in it anywhere: of a variable that one of its services could be told.
+    pub fn mentions(&self, name: &str) -> bool {
+        let beside = self.repository.iter().flat_map(|repository| repository.files.values());
+        self.compose.contains(name) || beside.into_iter().any(|file| file.text.contains(name))
+    }
+
     /// Its images, in the words of a plan.
     pub fn images_of(&self) -> BTreeMap<String, Image> {
         self.images.iter().map(|(service, image)| (service.clone(), image.known())).collect()
+    }
+
+    /// Those of others, by their texts in the file.
+    pub fn images_of_others(&self) -> BTreeMap<String, SourceImage> {
+        let others = self.images.values().filter(|image| !image.text.is_empty());
+        others.map(|image| (image.text.clone(), image.clone())).collect()
     }
 
     /// The same file planned once more, with the same images and its databases where they are, and what
@@ -92,10 +112,24 @@ impl Source {
             catalogue,
             placed: self.placed(),
             images_of: self.images_of(),
+            repository: self.repository.clone().map(Arc::new),
             ..Draft::default()
         };
         (draft, unread)
     }
+}
+
+/// What a build says about an image that it has made, as it is kept.
+pub fn config_of_image(image: &Image) -> ImageConfig {
+    let Image { volumes, ports, command, health } = image.clone();
+    let health = health.map(|health| image_lookup::ImageHealth {
+        test: health.test,
+        interval: health.interval,
+        timeout: health.timeout,
+        start_period: health.start_period,
+        retries: health.retries,
+    });
+    ImageConfig { volumes, ports, command, health }
 }
 
 impl SourceImage {
@@ -172,6 +206,10 @@ pub struct Draft {
     /// What is known of the images, by their texts in the file and by the services' names there.
     pub images: BTreeMap<String, Image>,
     pub images_of: BTreeMap<String, Image>,
+    /// What lies beside a file in a repository.
+    pub repository: Option<Arc<Repository>>,
+    /// Names that have a value which is not known yet, or which whoever plans it does not see.
+    pub hidden: BTreeSet<String>,
 }
 
 impl Draft {
@@ -190,7 +228,8 @@ impl Draft {
             addresses: &self.addresses,
             images: &self.images,
             images_of: &self.images_of,
-            ..Given::default()
+            repository: self.repository.as_deref(),
+            hidden: &self.hidden,
         };
         Plan::of(&self.compose, &given)
     }

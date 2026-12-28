@@ -109,7 +109,11 @@ pub async fn list_services(state: &AppState, caller: &Caller, project_id: Uuid) 
     access.require_in_project(Action::ComputeRead, project.id)?;
     ensure_enabled(state)?;
     let rows = repo::compute::services_of_project(&state.db, project.id).await?;
-    let choice = repo::compute::newest_choice(&state.db, project.id).await?;
+    let choice = match repo::apps::compose_file_of(&state.db, project.id).await? {
+        // Something else runs in their place.
+        Some(_) => None,
+        None => repo::compute::newest_choice(&state.db, project.id).await?,
+    };
     let found = choice.map(|choice| choice::not_running(choice, &rows)).unwrap_or_default();
     Ok(ServiceList { data: rows.into_iter().map(service_view).collect(), found })
 }
@@ -162,6 +166,10 @@ pub async fn create_service(
     let mut tx = state.db.begin().await?;
     // Serializes creations in one project (the count below).
     repo::projects::lock(&mut tx, project.id).await?.ok_or_else(AppError::not_found)?;
+    if let Some(file) = repo::apps::compose_file_of(&mut *tx, project.id).await? {
+        let detail = format!("`{file}` in the project's repository says what its services are. Add this one there.");
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
+    }
     let (services, most) = repo::compute::service_room(&mut *tx, project.id).await?;
     if services >= most {
         return Err(too_many_services(most));

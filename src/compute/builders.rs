@@ -5,7 +5,7 @@
 
 use crate::apps::restores::reserve;
 use crate::config::{ComputeConfig, Sandbox};
-use crate::fleet::{GIT_SINCE, agent_knows};
+use crate::fleet::{COMPOSE_SINCE, GIT_SINCE, agent_knows};
 use crate::repo::builds::Place;
 
 const MIB: i64 = 1 << 20;
@@ -101,6 +101,11 @@ pub fn location(node: &Place) -> &'static str {
 /// Its agent builds from any Git, and brings what a build leaves behind.
 pub fn knows_git(node: &Place) -> bool {
     agent_knows(node.agent_version.as_deref(), GIT_SINCE)
+}
+
+/// Its agent builds the services of a compose file.
+pub fn knows_compose(node: &Place) -> bool {
+    agent_knows(node.agent_version.as_deref(), COMPOSE_SINCE)
 }
 
 /// What a build may use on a node, or why none runs there.

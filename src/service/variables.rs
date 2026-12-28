@@ -243,7 +243,7 @@ pub async fn is_told(
     }
     let files = repo::apps::sources_of(conn, environment_id).await?;
     let names = |file: &VersionRow| match Source::open(keyring, &file.source) {
-        Ok(source) => keys.iter().any(|key| source.compose.contains(key)),
+        Ok(source) => keys.iter().any(|key| source.mentions(key)),
         Err(_) => true,
     };
     Ok(!files.iter().any(|file| file.serves) || files.iter().any(names))
