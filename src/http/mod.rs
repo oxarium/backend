@@ -535,6 +535,10 @@ fn long_routes() -> Router<AppState> {
             get(sandboxes::list).post(sandboxes::create).layer(DefaultBodyLimit::max(SANDBOX_BODY_LIMIT)),
         )
         .route(
+            "/v1/environments/{environment_id}/sandboxes/run",
+            post(sandboxes::run).layer(DefaultBodyLimit::max(DEPLOYMENT_BODY_LIMIT)),
+        )
+        .route(
             "/v1/sandboxes/{sandbox_id}/commands",
             post(sandboxes::run_command).layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT)),
         )
