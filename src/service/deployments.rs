@@ -1817,7 +1817,9 @@ pub(super) async fn call_off(
         let note = Some("The deployment was canceled.");
         repo::approvals::decide(&mut *conn, approval_id, ApprovalStatus::Rejected, &audit.actor, note).await?;
     }
-    let mut effects = Effects { attention: vec![env.id], ..Effects::default() };
+    // A build that runs for it ends now, not with the next minute.
+    let room_for_builds = matches!(row.status, DeploymentStatus::Queued | DeploymentStatus::Building);
+    let mut effects = Effects { attention: vec![env.id], room_for_builds, ..Effects::default() };
     if begun {
         effects.merge(crate::compute::controller::take_back(&mut *conn, state, env, row).await?);
     }

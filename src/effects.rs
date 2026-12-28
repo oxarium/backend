@@ -35,7 +35,7 @@ pub struct Effects {
     pub restart: Vec<Uuid>,
     /// Commands in containers of which there is something new ([`crate::compute::exec::Exec::news`]).
     pub commands: Vec<Uuid>,
-    /// A build has left its node, and another one may begin there ([`crate::compute::builds::kick`]).
+    /// A build has left its node or has to, and another one may begin there ([`crate::compute::builds::kick`]).
     pub room_for_builds: bool,
 }
 
