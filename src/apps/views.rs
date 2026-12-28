@@ -47,6 +47,8 @@ struct CheckedService {
     compose_name: String,
     kind: ServiceKind,
     image: String,
+    /// Out of its repository.
+    built: bool,
     job: bool,
     waits_for: Vec<String>,
 }
@@ -135,6 +137,8 @@ pub fn variables(plan: &Plan, with_defaults: bool) -> Vec<AppVariable> {
 /// The app that a project is.
 #[derive(Serialize)]
 pub struct ProjectApp {
+    /// The compose file of the project's repository that it runs.
+    pub file: Option<String>,
     pub slug: Option<String>,
     pub name: String,
     pub revision: Option<String>,
@@ -202,6 +206,7 @@ pub fn check(plan: &Plan, images: &Images, space: &Space, errors: Vec<AppFinding
         compose_name: service.compose_name.clone(),
         kind: kind_of(service.role),
         image: service.image.to_string(),
+        built: service.built.is_some(),
         job: service.job,
         waits_for: service.waits_for.iter().map(|wait| wait.service.clone()).collect(),
     };
