@@ -897,6 +897,12 @@ pub async fn update(state: &AppState, caller: &Caller, project_id: Uuid, req: Ap
     }
     let app = repo::apps::app(&state.db, project.id).await?.ok_or_else(AppError::not_found)?;
     ensure_on(state)?;
+    if let Some(file) = repo::apps::compose_file_of(&state.db, project.id).await? {
+        let detail = format!(
+            "This app runs `{file}` of the project's repository. Change it there and push, or deploy the project again."
+        );
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
+    }
     let mut errors = Vec::new();
     let said = said(req.values, None, &mut errors);
     let env = production(state, project.id).await?;

@@ -215,6 +215,10 @@ async fn add_service(
 
     // Serializes creations in one project (the count below).
     repo::projects::lock(&mut *conn, project_id).await?.ok_or_else(AppError::not_found)?;
+    if let Some(file) = repo::apps::compose_file_of(&mut *conn, project_id).await? {
+        let detail = format!("`{file}` in the project's repository says what its services are. Add this one there.");
+        return Err(AppError::conflict(ErrorCode::Conflict, detail));
+    }
     let (services, most) = repo::compute::service_room(&mut *conn, project_id).await?;
     if services >= most {
         return Err(too_many_services(most));
