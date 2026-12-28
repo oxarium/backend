@@ -21,6 +21,8 @@ pub struct Wants {
 /// A service as somebody sees it in a list.
 pub struct Listed {
     pub name: String,
+    /// What else it is called: its `container_name`, and its aliases.
+    pub names: Vec<String>,
     /// Its image has to be built. Otherwise it is this one.
     pub built: bool,
     pub image: Option<String>,
@@ -70,6 +72,7 @@ impl Wants {
             let built = build_of(service, &all).is_some();
             Listed {
                 name: service.name.to_string(),
+                names: service.names.iter().map(|name| name.to_string()).collect(),
                 built,
                 image: service.image.as_ref().filter(|_| !built).map(|(text, _)| text.to_string()),
                 started: service.start == Start::Yes,

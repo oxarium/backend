@@ -42,8 +42,11 @@ pub(crate) enum Start {
     Profile,
 }
 
+#[derive(Clone)]
 pub(crate) struct Service {
     pub name: Arc<str>,
+    /// It runs once before this other service of the file starts, with the image and the disks of that one.
+    pub before: Option<Arc<str>>,
     pub place: Place,
     pub start: Start,
     /// Whoever wants one of them has it started as well.
@@ -99,6 +102,7 @@ pub(crate) struct Service {
 }
 
 /// An image that is built out of the repository. Paths count from its top.
+#[derive(Clone)]
 pub(crate) struct Build {
     pub context: String,
     pub dockerfile: String,
@@ -108,11 +112,13 @@ pub(crate) struct Build {
     pub args: Vec<Variable>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Tmpfs {
     pub path: String,
     pub bytes: Option<i64>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Variable {
     pub name: Arc<str>,
     /// None: the name is handed through, and it has no value.
@@ -134,6 +140,7 @@ impl Variable {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ServiceMount {
     /// The key of the volume, or a folder beside the file (`./data`). None: an anonymous one.
     pub volume: Option<String>,
@@ -150,6 +157,7 @@ impl ServiceMount {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ServiceFile {
     pub path: String,
     pub content: Arc<str>,
@@ -170,6 +178,7 @@ pub(crate) enum Condition {
     Completed,
 }
 
+#[derive(Clone)]
 pub(crate) struct Dependency {
     pub service: Arc<str>,
     pub condition: Condition,
@@ -177,7 +186,7 @@ pub(crate) struct Dependency {
     pub place: Place,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Health {
     /// `CMD …` or `CMD-SHELL …`. None: the image's own.
     pub test: Option<Vec<Arc<str>>>,
@@ -436,9 +445,15 @@ pub(crate) fn read<'t>(r: &mut Reader<'t, '_>, entry: &'t Entry, shared: &Sectio
 }
 
 impl Service {
+    /// The name in the file by which its image and its disks are known.
+    pub fn known_as(&self) -> &Arc<str> {
+        self.before.as_ref().unwrap_or(&self.name)
+    }
+
     fn new(entry: &Entry) -> Self {
         Self {
             name: entry.key.clone(),
+            before: None,
             place: entry.place,
             start: Start::Yes,
             profiles: Vec::new(),
