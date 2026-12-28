@@ -498,6 +498,13 @@ fn by_hand(file: &str) -> Value {
     json!({ "compose": file, "settings": { "release": { "web": BY_HAND } } })
 }
 
+/// The same for a project that is new.
+fn new_by_hand(file: &str) -> Value {
+    let mut wanted = by_hand(file);
+    wanted["name"] = json!("Notes");
+    wanted
+}
+
 /// The console and the server go on until a deployment has ended: how it is then, and what the server was asked to run
 /// each time.
 async fn on_its_way(server: &Server, deployment: Uuid) -> (Value, Vec<Containers>) {
@@ -546,7 +553,7 @@ async fn what_people_do_by_hand_runs_before_a_service_starts() {
     assert_eq!(r.body["release"], json!([{ "service": "web", "command": BY_HAND }]), "{}", r.text);
     assert_eq!(r.body["errors"], json!([]), "{}", r.text);
 
-    let (project, environment, deployment) = server.install(by_hand(&file)).await;
+    let (project, environment, deployment) = server.install(new_by_hand(&file)).await;
     let (d, all) = on_its_way(&server, deployment).await;
     assert_eq!(d["status"], "ready", "{d}");
     assert_eq!(in_turn(&all), [vec!["db:17"], vec!["db:17", "web-release:1"], vec!["db:17", "web:1"]]);
@@ -617,7 +624,7 @@ services:
 volumes: { data: }
 ",
     );
-    let (project, _, deployment) = server.install(by_hand(&file)).await;
+    let (project, _, deployment) = server.install(new_by_hand(&file)).await;
     let (d, all) = on_its_way(&server, deployment).await;
     assert_eq!(d["status"], "ready", "{d}");
     assert_eq!(in_turn(&all), [["mail:1", "web-release:1"], ["mail:1", "web:1"]]);
@@ -651,7 +658,7 @@ services:
   search: { image: 'REGISTRY/acme/search:1', mem_reservation: 6g }
 ",
     );
-    let (project, _, deployment) = server.install(by_hand(&file)).await;
+    let (project, _, deployment) = server.install(new_by_hand(&file)).await;
     let (d, all) = on_its_way(&server, deployment).await;
     assert_eq!(d["status"], "ready", "{d}");
     assert_eq!(in_turn(&all), [["search:1", "web-release:1"], ["search:1", "web:1"]]);
