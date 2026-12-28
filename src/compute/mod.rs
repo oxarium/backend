@@ -48,6 +48,8 @@ pub struct Compute {
     pub exec: exec::Exec,
     /// The HTTP routes generation and its cached snapshot.
     pub routes: RoutesHub,
+    /// Which snapshot each HTTP router has.
+    pub routes_taken: routes::Taken,
     /// The controller owes the HTTP routers a routes-generation bump.
     pub routes_dirty: RoutesDirty,
     /// Post-commit bumps of the HTTP routes generation, shared by concurrent changes.
