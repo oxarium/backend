@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 
 use common::agent::{AgentResp, Conn, SimAgent, connector, csr_pem, new_key};
 use common::router::{FakeRouter, pg_database, pg_role};
-use common::s3::{BUCKET, FakeS3};
+use common::s3::{BUCKET, FakeS3, tar_zst};
 use common::{Auth, Fleet, Resp, TestApp, User, memory};
 use http::StatusCode;
+use oxarium_backend::compute::builds;
 use oxarium_backend::config::BackupStorage;
 use oxarium_backend::db::controller;
 use oxarium_backend::fleet::{health, scheduler};
@@ -3172,6 +3173,78 @@ impl Apps<'_> {
         r.assert(StatusCode::OK, "");
         r.body["data"][0]["image"].clone()
     }
+}
+
+/// Code with its own `migrations/*.sql`, whose first deployment makes its database as well: the files are planned once
+/// there is something to compare them with, and have run before the release command and the new version.
+#[tokio::test]
+async fn migrations_run_on_the_database_that_came_with_them() {
+    let c = Cluster::start_with(|env| {
+        for (name, value) in [
+            ("APPS_DOMAIN", APPS_DOMAIN),
+            ("HTTP_ROUTER_IMAGE", "registry.example/oxarium-http-router:0.4.0"),
+            ("REGISTRY_HOST", "registry.example.test"),
+            ("BUILDER_IMAGE", "registry.example/oxarium-builder:1"),
+            ("COMPUTE_DRAIN_S", "0"),
+        ] {
+            env.insert(name.to_owned(), value.to_owned());
+        }
+    })
+    .await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    oxarium_backend::compute::startup(&app.state).await.unwrap();
+    let apps = Apps { c: &c, node: c.node("compute", "compute-1").await };
+    let builder = c.node("builder", "builder-1").await;
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "shop").await;
+
+    // The code is there, and a server has built it.
+    let source = json!({ "type": "upload", "sha256": "5e".repeat(32), "size_bytes": 3 });
+    let r = app.post(&format!("/v1/environments/{prod}/deployments"), owner, json!({ "source": source })).await;
+    r.assert(StatusCode::CREATED, "");
+    let id = uuid_at(&r.body, "/id");
+    c.s3.upload(r.body["upload"]["url"].as_str().unwrap(), vec![1, 2, 3]);
+    app.post_empty(&format!("/v1/deployments/{id}/start"), owner).await.assert(StatusCode::OK, "");
+    builds::run(&app.state).await;
+    let desired = builder.desired(0, 0).await.body;
+    let build = desired["instances"].as_array().unwrap().iter().find(|i| i["kind"] == "build").expect("a build");
+    let items: &[u8] = b"DROP TABLE IF EXISTS items; CREATE TABLE items (id int);";
+    let left = tar_zst(&[("migrations/0001_items.sql", items)]);
+    c.s3.upload(build["spec"]["artifacts_url"].as_str().unwrap(), left);
+    let web = json!({
+        "name": "web", "state": "succeeded", "builder": "node", "runtime": "container", "start": "node server.js",
+        "digest": format!("sha256:{}", "5e".repeat(32)), "image_bytes": 81_234_567, "duration_ms": 84_211,
+        "needs": { "database": {}, "release": "node seed.js" },
+    });
+    let said = json!({
+        "id": build["id"], "generation": build["generation"], "state": "stopped", "restarts": 0,
+        "build": { "phase": "done", "failure": null, "services": [web] },
+    });
+    builder.report(desired["generation"].as_i64().unwrap(), json!([said]), json!([])).await.assert(200, "");
+    builds::run(&app.state).await;
+
+    // Its database is made, and until that is there nothing goes on.
+    let d = apps.until(id, None, |d| d["needs"]["database"] == "made").await;
+    assert_eq!((&d["migrations"]["database_id"], &d["migrations"]["pending"]), (&Value::Null, &json!([])), "{d}");
+    let r = app.get(&format!("/v1/environments/{prod}/database"), owner).await;
+    r.assert(StatusCode::OK, "");
+    let (db_id, db_ref) = (uuid_at(&r.body, "/id"), r.body["ref"].as_str().unwrap().to_owned());
+    c.pass().await;
+    c.converge(&c.db_node).await;
+    c.platform_schema(&db_ref).await;
+    c.pass().await;
+    assert_eq!(c.get_db(db_id).await["status"], "ready");
+    c.sync_routes().await;
+
+    let d = apps.until(id, None, |d| d["release_command"]["state"] == "running").await;
+    assert_eq!(c.scalar(&db_ref, TABLE_COUNT).await, 1, "before the release command: {d}");
+    assert_eq!(d["migrations"]["database_id"], db_id.to_string(), "{d}");
+    let d = apps.finish(id, Some(0)).await;
+    assert_eq!(d["status"], "ready", "{d}");
+    let r = app.get(&format!("/v1/databases/{db_id}/migrations"), owner).await;
+    let ran: Vec<_> = r.body["data"].as_array().unwrap().iter().map(|m| (&m["name"], &m["deployment_id"])).collect();
+    assert_eq!(ran, [(&json!("0001_items.sql"), &json!(id))]);
+    c.drop_platform(&[&db_ref]).await;
+    c.drop_test_databases().await;
 }
 
 /// Migrations and the release command run as part of a release: planned

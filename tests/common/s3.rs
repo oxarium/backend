@@ -17,6 +17,22 @@ use tokio::net::TcpListener;
 pub const BUCKET: &str = "oxarium-backups";
 const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
+/// A `tar.zst` of regular files, like the builder's artifacts archive.
+pub fn tar_zst(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in files {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        header[156] = b'0';
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    ruzstd::encoding::compress_to_vec(out.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)
+}
+
 #[derive(Clone, Default)]
 pub struct FakeS3 {
     pub objects: Arc<Mutex<BTreeSet<String>>>,
@@ -53,6 +69,14 @@ impl FakeS3 {
 
     pub fn put(&self, key: &str) {
         self.objects.lock().unwrap().insert(key.to_owned());
+    }
+
+    /// What somebody brings to an address that was signed for them.
+    pub fn upload(&self, url: &str, bytes: Vec<u8>) {
+        let url: url::Url = url.parse().unwrap();
+        let key = url.path().trim_start_matches(&format!("/{BUCKET}/"));
+        self.bodies.lock().unwrap().insert(key.to_owned(), bytes);
+        self.put(key);
     }
 
     pub fn keys(&self) -> Vec<String> {
