@@ -37,6 +37,7 @@ mod frame;
 mod message;
 mod messages;
 mod outbox;
+mod policies;
 mod reader;
 mod room;
 mod socket;

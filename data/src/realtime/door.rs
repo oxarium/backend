@@ -1,5 +1,6 @@
 //! What comes over HTTP: the handshake that opens a socket, and the messages of those who have none.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -15,13 +16,17 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 
+use super::changes::Viewer;
 use super::frame::{MESSAGE_MAX, accept, is_key};
 use super::message::{self, App, Body, NAME_MAX, Version, object, text, wrapped};
-use super::socket::{PREFIX, Session, serve};
+use super::policies::{self, BROADCAST, Silent};
+use super::room::Name;
+use super::socket::{ONLY_PRIVATE, PREFIX, Session, serve};
 use super::{Admitted, Database, Realtime, WAIT, Wire};
-use crate::budget::{BodyError, Patience, Timed, read_body};
+use crate::budget::{BodyError, Charge, Patience, Room, Timed, read_body};
 use crate::revocations::rfc3339;
 use crate::server::{Answer, allow_any_origin, json_answer, percent_decode, unix_now};
 use crate::snapshot::Served;
@@ -178,6 +183,15 @@ fn entered<'a>(entry: &Entry<'a>) -> Result<Entered<'a>, Value> {
     }
 }
 
+/// What somebody sends over HTTP.
+struct Sent {
+    who: Caller,
+    /// The project's share of the budget.
+    share: Arc<Semaphore>,
+    body: Bytes,
+    _charge: Charge,
+}
+
 struct Door<'a> {
     realtime: &'a Arc<Realtime>,
     served: &'a Arc<Served>,
@@ -255,15 +269,16 @@ impl Door<'_> {
     }
 
     /// Whether whoever sends a message over HTTP may do that, and what they send.
-    async fn sends<B: HttpBody<Data = Bytes>>(&self, body: B) -> Result<(Bytes, crate::budget::Charge), Answer> {
-        self.who(self.says("apikey"), self.says("authorization")).map_err(|(status, why)| {
+    async fn sends<B: HttpBody<Data = Bytes>>(&self, body: B) -> Result<Sent, Answer> {
+        let who = self.who(self.says("apikey"), self.says("authorization")).map_err(|(status, why)| {
             let answer = unsent(status, why);
             if status == StatusCode::SERVICE_UNAVAILABLE { later(answer) } else { answer }
         })?;
         let budget = &self.realtime.common.budget;
         let share = self.realtime.place(self.served).map_or_else(|| budget.project(), |place| place.share.clone());
         let mut room = Patience::new(budget, &share, WAIT);
-        read_body(&mut room, body, MESSAGE_MAX, Instant::now() + BODY_WITHIN).await.map_err(|why| match why {
+        let read = read_body(&mut room, body, MESSAGE_MAX, Instant::now() + BODY_WITHIN).await;
+        let (body, _charge) = read.map_err(|why| match why {
             BodyError::NoRoom => later(unsent(StatusCode::SERVICE_UNAVAILABLE, "Too much is being sent at once")),
             BodyError::TooLarge => {
                 let most = MESSAGE_MAX >> 10;
@@ -271,13 +286,32 @@ impl Door<'_> {
             }
             BodyError::Late => unsent(StatusCode::REQUEST_TIMEOUT, "The message did not arrive in time"),
             BodyError::Broken => unsent(StatusCode::BAD_REQUEST, "The message broke off"),
-        })
+        })?;
+        Ok(Sent { who, share, body, _charge })
+    }
+
+    /// Whether the policies let `sent` go to the private channel `topic`. Whoever has the secret key is not asked for.
+    async fn may_send(&self, sent: &Sent, topic: &str) -> Result<bool, Silent> {
+        if matches!(sent.who, Caller::Service) {
+            return Ok(true);
+        }
+        let by = Instant::now() + BODY_WITHIN;
+        let budget = &self.realtime.common.budget;
+        let room = Room { budget, project: &sent.share, wait: WAIT, by, max: policies::ANSWER_MAX };
+        let viewer = Viewer::of(&sent.who, None);
+        let rights = policies::asks(&**self.db, room, &viewer, topic, (&[], &[BROADCAST])).await?;
+        Ok(rights.write(BROADCAST))
+    }
+
+    /// Whether a public message goes nowhere here.
+    fn only_private(&self) -> bool {
+        self.served.db.settings.realtime_private_only
     }
 
     /// `{"messages": [{"topic", "event", "payload"}]}`: all of them, or none if one is not as it has to be.
     async fn batch<B: HttpBody<Data = Bytes>>(&self, body: B) -> Result<Answer, Answer> {
-        let (body, _charge) = self.sends(body).await?;
-        let Some(batch) = std::str::from_utf8(&body).ok().and_then(object::<Batch<'_>>) else {
+        let sent = self.sends(body).await?;
+        let Some(batch) = std::str::from_utf8(&sent.body).ok().and_then(object::<Batch<'_>>) else {
             return Err(unsent(StatusCode::BAD_REQUEST, "The body is no JSON object"));
         };
         let blank = || invalid(json!({ "messages": ["can't be blank"] }));
@@ -292,21 +326,36 @@ impl Door<'_> {
             let errors: Vec<_> = entered.into_iter().map(|one| one.err().unwrap_or_else(|| json!({}))).collect();
             return Err(invalid(json!({ "messages": errors })));
         }
+        let entered: Vec<_> = entered.into_iter().flatten().collect();
+        if self.only_private() && entered.iter().any(|one| !one.private) {
+            return Err(unsent(StatusCode::FORBIDDEN, ONLY_PRIVATE));
+        }
         let Some(place) = self.realtime.place(self.served) else { return Ok(accepted()) };
-        // Nobody is in a private channel, so nobody misses what goes to one.
-        for one in entered.into_iter().flatten().filter(|one| !one.private) {
+        // What may not go to a private channel is left out, and the answer does not say so: nor does the original's.
+        let mut may: HashMap<&str, bool> = HashMap::new();
+        for one in &entered {
             let topic = format!("{PREFIX}{}", one.topic);
+            let name = Name { topic: &topic, private: one.private };
+            if !place.is_met(name) {
+                continue;
+            }
+            if one.private && !may.contains_key(&*one.topic) {
+                may.insert(&one.topic, self.may_send(&sent, &one.topic).await == Ok(true));
+            }
+            if one.private && may.get(&*one.topic) != Some(&true) {
+                continue;
+            }
             let form = |version| {
-                let payload = wrapped(&one.event, one.payload);
+                let payload = wrapped(&one.event, one.payload, "");
                 Some(text(version, (None, None), &topic, "broadcast", &payload))
             };
-            place.broadcast(&topic, None, form).await.map_err(|_| too_many())?;
+            place.broadcast(name, None, form).await.map_err(|_| too_many())?;
         }
         Ok(accepted())
     }
 
     /// One message, the body as it is: any JSON, or bytes.
-    async fn message<B>(&self, topic: &str, event: &str, private: bool, body: B) -> Result<Answer, Answer>
+    async fn message<B>(&self, to: &str, event: &str, private: bool, body: B) -> Result<Answer, Answer>
     where
         B: HttpBody<Data = Bytes>,
     {
@@ -317,26 +366,36 @@ impl Door<'_> {
             let why = "Unsupported Media Type. Use application/json or application/octet-stream";
             return Err(refused(StatusCode::UNSUPPORTED_MEDIA_TYPE, why));
         }
-        let (body, _charge) = self.sends(body).await?;
-        if private {
-            return Err(unsent(StatusCode::FORBIDDEN, "Unauthorized"));
+        let sent = self.sends(body).await?;
+        if !private && self.only_private() {
+            return Err(unsent(StatusCode::FORBIDDEN, ONLY_PRIVATE));
         }
-        let topic = format!("{PREFIX}{topic}");
+        let topic = format!("{PREFIX}{to}");
         for (field, name) in [("topic", topic.as_str()), ("event", event)] {
             if name.len() > NAME_MAX {
                 return Err(invalid(json!({ field: [format!("should be at most {NAME_MAX} byte(s)")] })));
             }
         }
         let body = if json {
-            let value = serde_json::from_slice::<&RawValue>(&body);
+            let value = serde_json::from_slice::<&RawValue>(&sent.body);
             Body::Json(value.map_err(|_| unsent(StatusCode::BAD_REQUEST, "The body is not JSON"))?.get())
         } else {
-            Body::Bytes(&body)
+            Body::Bytes(&sent.body)
         };
+        if private {
+            let unprocessable = |why| unsent(StatusCode::UNPROCESSABLE_ENTITY, why);
+            match self.may_send(&sent, to).await {
+                Ok(true) => {}
+                Ok(false) => return Err(unsent(StatusCode::FORBIDDEN, "Unauthorized")),
+                Err(Silent::Broken) => return Err(unprocessable("RLS policy error")),
+                Err(Silent::Slow) => return Err(unprocessable("Query canceled")),
+                Err(Silent::Away) => return Err(unprocessable("Tenant database unavailable")),
+            }
+        }
         let app = App { event, body };
         if let Some(place) = self.realtime.place(self.served) {
-            let form = |version| message::broadcast(version, &topic, app);
-            place.broadcast(&topic, None, form).await.map_err(|_| too_many())?;
+            let form = |version| message::broadcast(version, &topic, app, "");
+            place.broadcast(Name { topic: &topic, private }, None, form).await.map_err(|_| too_many())?;
         }
         Ok(accepted())
     }

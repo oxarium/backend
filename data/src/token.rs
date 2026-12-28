@@ -169,6 +169,7 @@ mod tests {
                 anon_exact_count: true,
                 timeouts_ms: Timeouts::default(),
                 realtime: false,
+                realtime_private_only: false,
             },
             memory_bytes: 1 << 28,
             pool_data: None,

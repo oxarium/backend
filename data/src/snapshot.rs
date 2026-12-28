@@ -73,6 +73,9 @@ pub struct Settings {
     /// `/realtime/v1` is served too.
     #[serde(default)]
     pub realtime: bool,
+    /// Nobody joins a channel there that is not private.
+    #[serde(default)]
+    pub realtime_private_only: bool,
 }
 
 /// How long a statement of each role may run, in milliseconds (`docs/data-api.md` section 4). What the
