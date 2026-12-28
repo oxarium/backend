@@ -729,7 +729,10 @@ async fn deploy_release_route_and_roll_back() {
     let rolled = app.post_empty(&format!("/v1/environments/{prod}/rollback"), owner).await;
     rolled.assert(StatusCode::CREATED, "");
     answers.push(rolled.text.clone());
-    assert_eq!(rolled.body["source"], json!({ "type": "deployment", "deployment_id": d1, "kind": "rollback" }));
+    assert_eq!(
+        rolled.body["source"],
+        json!({ "type": "deployment", "deployment_id": d1, "kind": "rollback", "compose_file": null })
+    );
     assert_eq!(rolled.body["number"], 4);
     let d4 = uuid_at(&rolled.body, "/id");
     let d = c.finish(d4).await;
@@ -832,7 +835,10 @@ async fn promote_cancel_and_supersede() {
     let promoted = app.post_empty(&format!("/v1/deployments/{a_id}/promote"), owner).await;
     promoted.assert(StatusCode::CREATED, "");
     assert_eq!(promoted.body["environment_id"], prod.to_string());
-    assert_eq!(promoted.body["source"], json!({ "type": "deployment", "deployment_id": a_id, "kind": "promote" }));
+    assert_eq!(
+        promoted.body["source"],
+        json!({ "type": "deployment", "deployment_id": a_id, "kind": "promote", "compose_file": null })
+    );
     let p = c.finish(uuid_at(&promoted.body, "/id")).await;
     assert_eq!(p["status"], "ready", "{p}");
     let web = c.runtime(prod, "web").await;
@@ -2995,7 +3001,10 @@ async fn managed_variables_and_rotation_restart() {
     let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
     let restart = latest.body["data"][0].clone();
     assert_ne!(restart["id"], d1["id"], "{}", latest.text);
-    assert_eq!(restart["source"], json!({ "type": "deployment", "deployment_id": d1["id"], "kind": "restart" }));
+    assert_eq!(
+        restart["source"],
+        json!({ "type": "deployment", "deployment_id": d1["id"], "kind": "restart", "compose_file": null })
+    );
     assert_eq!(restart["created_by"]["type"], "system");
     assert_eq!(c.runtime(prod, "web").await["config_stale"], true);
     let done = c.finish(uuid_at(&restart, "/id")).await;
@@ -3102,7 +3111,10 @@ async fn a_rotation_during_a_deployment_restarts_it_when_ready() {
     assert_eq!(deployments(app).await, 3);
     let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
     let restart = latest.body["data"][0].clone();
-    assert_eq!(restart["source"], json!({ "type": "deployment", "deployment_id": d2, "kind": "restart" }));
+    assert_eq!(
+        restart["source"],
+        json!({ "type": "deployment", "deployment_id": d2, "kind": "restart", "compose_file": null })
+    );
     assert_eq!(restart["created_by"]["type"], "system");
     let causes: Vec<String> = sqlx::query_scalar(
         "SELECT metadata->>'cause' FROM audit_events WHERE action = 'service.restarted' ORDER BY id DESC LIMIT 1",
@@ -3257,7 +3269,10 @@ async fn a_rotation_during_a_failing_deployment_restarts_the_old_release() {
     assert_eq!(deployments(app).await, 3);
     let latest = app.get(&format!("/v1/environments/{prod}/deployments?limit=1"), owner).await;
     let restart = latest.body["data"][0].clone();
-    assert_eq!(restart["source"], json!({ "type": "deployment", "deployment_id": first, "kind": "restart" }));
+    assert_eq!(
+        restart["source"],
+        json!({ "type": "deployment", "deployment_id": first, "kind": "restart", "compose_file": null })
+    );
     assert_eq!(c.finish(uuid_at(&restart, "/id")).await["status"], "ready");
     let now = database_url(app, prod).await;
     for (deployment, url) in serving_web(&c).await {
