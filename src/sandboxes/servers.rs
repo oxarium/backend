@@ -2,7 +2,9 @@
 
 use std::cmp::Reverse;
 
-use super::numbers::{ADDRESSES, ADDRESSES_LEFT, ADDRESSES_MAX, CEILING_PART, MEMORY_MB, MEMORY_USUAL_MB, MIB};
+use super::numbers::{
+    ADDRESSES, ADDRESSES_LEFT, ADDRESSES_MAX, CEILING_PART, MEMORY_MB, MEMORY_USUAL_MB, MIB, WAITING_BYTES_MAX,
+};
 use crate::config::{Config, Sandbox};
 use crate::domain::Pool;
 use crate::fleet::{SANDBOX_SINCE, agent_knows};
@@ -133,6 +135,8 @@ pub enum Full {
     Memory,
     Disk,
     Addresses,
+    /// What it is told of those that do not run yet.
+    Waiting,
     /// It does not answer now.
     Silent,
 }
@@ -147,6 +151,7 @@ impl Full {
             Self::Memory => "The server has too little memory free now. Ask for less, or try again later.",
             Self::Disk => "The server's disk has no room for another sandbox now.",
             Self::Addresses => "The server has no address for another sandbox now. Try again in a minute.",
+            Self::Waiting => "Too much waits for the server to start it. Try again in a moment.",
             Self::Silent => "The server does not answer now. Try again in a minute.",
         }
     }
@@ -178,6 +183,9 @@ pub fn room(config: &Config, of: &Server, memory: i64, disk: i64) -> Result<i64,
     if of_sandboxes >= ADDRESSES_MAX || of_sandboxes + of.others >= ADDRESSES - ADDRESSES_LEFT {
         return Err(Full::Addresses);
     }
+    if of.waiting_bytes > WAITING_BYTES_MAX {
+        return Err(Full::Waiting);
+    }
     Ok(of_all.min(of_its_own))
 }
 
@@ -199,7 +207,11 @@ pub fn best<'a>(config: &Config, servers: &'a [Server], memory: i64, disk: i64) 
 }
 
 /// In how many seconds it is worth asking again: something is free on one of them then, or one has spoken.
-pub fn again_in(servers: &[Server]) -> u64 {
+pub fn again_in(why: Full, servers: &[Server]) -> u64 {
+    if why == Full::Waiting {
+        // A few of them run by then, or none ever will.
+        return 5;
+    }
     servers.iter().filter_map(|of| of.next_free_s).min().unwrap_or(60).clamp(1, 3600).unsigned_abs()
 }
 
@@ -238,6 +250,7 @@ mod tests {
             taken_bytes: 0,
             coming_bytes: 0,
             unwritten_bytes: 0,
+            waiting_bytes: 0,
             sandboxes: 0,
             resting: 0,
             others: 5,
@@ -309,7 +322,7 @@ mod tests {
             let (memory_free, coming_bytes) = (Some(memory * MIB), coming * MIB);
             one(&Server { memory_free, coming_bytes, taken_bytes: coming_bytes, ..of.clone() })
         };
-        assert_eq!((free(512, 0), free(511, 0)), (Ok(0), Err(Full::Memory)));
+        assert_eq!((free(512, 0), free(511, 0), free(0, 0)), (Ok(0), Err(Full::Memory), Err(Full::Memory)));
         assert_eq!((free(1024, 512), free(1023, 512)), (Ok(0), Err(Full::Memory)));
         // 40 GB of disk are full at 32, and 10 are used.
         assert!(one(&Server { unwritten_bytes: 21 << 30, ..of.clone() }).is_ok());
@@ -320,6 +333,8 @@ mod tests {
         };
         assert!(addresses(1, 126, 5) && !addresses(1, 127, 5) && !addresses(128, 0, 0));
         assert!(addresses(0, 0, 220) && !addresses(0, 0, 221) && !addresses(1, 0, 220));
+        assert!(one(&Server { waiting_bytes: 2 * MIB, ..of.clone() }).is_ok());
+        assert_eq!(one(&Server { waiting_bytes: 2 * MIB + 1, ..of.clone() }), Err(Full::Waiting));
     }
 
     #[test]
@@ -340,8 +355,10 @@ mod tests {
         assert_eq!(of(&[]), Err(Full::Silent));
 
         let free_in = |next_free_s| Server { next_free_s, ..server(7940) };
+        let again_in = |of: &[Server]| again_in(Full::Ceiling, of);
         assert_eq!(again_in(&[free_in(Some(840)), free_in(None), free_in(Some(25))]), 25);
         assert_eq!([again_in(&[free_in(Some(-3))]), again_in(&[free_in(Some(86_400))])], [1, 3600]);
         assert_eq!([again_in(&[free_in(None)]), again_in(&[])], [60, 60]);
+        assert_eq!(super::again_in(Full::Waiting, &[free_in(Some(840))]), 5);
     }
 }

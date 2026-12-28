@@ -36,7 +36,7 @@ pub struct Server {
     pub cannot_sandbox: Option<String>,
     pub healthy: bool,
     pub memory_bytes: i64,
-    /// What it had free at its last report.
+    /// What it had free for containers at its last report.
     pub memory_free: Option<i64>,
     pub disk_used: Option<i64>,
     pub disk_free: Option<i64>,
@@ -45,6 +45,8 @@ pub struct Server {
     pub coming_bytes: i64,
     /// What they may still write.
     pub unwritten_bytes: i64,
+    /// What those that wait to run make its desired state longer by.
+    pub waiting_bytes: i64,
     pub sandboxes: i64,
     /// Addresses that rest after a sandbox.
     pub resting: i64,
@@ -66,10 +68,10 @@ pub async fn servers(
 ) -> Result<Vec<Server>, sqlx::Error> {
     sqlx::query_as(
         "SELECT n.id, n.pool, n.agent_version, n.cannot_sandbox, n.health = 'healthy' AS healthy, n.memory_bytes, \
-                NULLIF((n.usage->>'memory_bytes_available')::bigint, 0) AS memory_free, \
+                (n.usage->>'memory_bytes_available')::bigint AS memory_free, \
                 (n.usage->>'disk_bytes_used')::bigint AS disk_used, \
                 (n.usage->>'disk_bytes_available')::bigint AS disk_free, \
-                c.taken_bytes, c.coming_bytes, c.unwritten_bytes, c.sandboxes, c.others, r.resting, \
+                c.taken_bytes, c.coming_bytes, c.unwritten_bytes, c.waiting_bytes, c.sandboxes, c.others, r.resting, \
                 ceil(LEAST(c.next_free_s, r.next_free_s))::bigint AS next_free_s, \
                 EXISTS (SELECT 1 FROM sandboxes h \
                         WHERE h.image_digest = $2 AND h.node_id = n.id \
@@ -82,6 +84,7 @@ pub async fn servers(
                     COALESCE(sum(GREATEST((i.spec->'resources'->>'disk_bytes')::bigint \
                                           - COALESCE(s.written_bytes, 0), 0)) \
                              FILTER (WHERE i.kind = 'sandbox'), 0)::bigint AS unwritten_bytes, \
+                    COALESCE(sum(octet_length(s.secret_sealed)), 0)::bigint AS waiting_bytes, \
                     count(*) FILTER (WHERE i.kind = 'sandbox') AS sandboxes, \
                     count(*) FILTER (WHERE i.kind <> 'sandbox') AS others, \
                     min(CASE WHEN i.kind <> 'sandbox' THEN NULL \
