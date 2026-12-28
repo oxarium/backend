@@ -348,6 +348,27 @@ pub async fn delete_service(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sql
     sqlx::query("DELETE FROM services WHERE id = $1").bind(id).execute(db).await.map(|_| ())
 }
 
+/// Deletes the services of a project where nothing goes with them: none has ever run, and what somebody has said about
+/// each is which app of the repository it is, and nothing else. All of them or none.
+pub async fn delete_unused_services(
+    db: impl PgExecutor<'_>,
+    project_id: Uuid,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH used AS ( \
+             SELECT 1 FROM services s WHERE s.project_id = $1 AND ( \
+                 (s.made_by = 'person' AND (s.config - 'build' <> '{}' OR (s.root = '.' AND s.config = '{}'))) \
+                 OR EXISTS (SELECT 1 FROM service_runtimes r WHERE r.service_id = s.id AND r.deployment_id IS NOT NULL) \
+                 OR EXISTS (SELECT 1 FROM instances i WHERE i.service_id = s.id) \
+                 OR EXISTS (SELECT 1 FROM domains d WHERE d.service_id = s.id)) \
+         ) \
+         DELETE FROM services WHERE project_id = $1 AND NOT EXISTS (SELECT 1 FROM used) RETURNING id, name",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+}
+
 /// Environments in which the service still runs (a runtime exists).
 pub async fn service_runtime_count(db: impl PgExecutor<'_>, service_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM service_runtimes WHERE service_id = $1")

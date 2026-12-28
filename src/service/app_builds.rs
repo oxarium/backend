@@ -27,6 +27,7 @@ use crate::effects::Effects;
 use crate::error::{AppError, AppFinding, AppResult, ErrorCode, FieldError};
 use crate::repo;
 use crate::repo::apps::AppRow;
+use crate::repo::audit::Resource;
 use crate::repo::builds::{BuildRow, InstanceBuild};
 use crate::repo::compute::{DeploymentRow, EnvRow};
 use crate::service::apps::{
@@ -100,10 +101,12 @@ pub async fn counts(
     Ok(Chosen::open(&state.keyring, project_id, &row)?.counts(token, &row.file, file))
 }
 
-/// Why a project cannot run a compose file of its repository: that needs a project of its own.
+/// Why a project cannot run a compose file of its repository: that needs a project of its own. Apps of the repository
+/// that were chosen before and have never run give their place to it.
 async fn in_the_way(
     conn: &mut PgConnection,
-    project_id: Uuid,
+    audit: &AuditCtx,
+    env: &EnvRow,
     app: Option<&AppRow>,
     file: &str,
 ) -> AppResult<Option<AppError>> {
@@ -111,11 +114,22 @@ async fn in_the_way(
         let what = if app.slug.is_some() { "is an app of the catalogue" } else { "runs a compose file of its own" };
         return Ok(Some(conflict(format!("This project {what}. `{file}` needs another project."))));
     }
-    if !repo::compute::services_of_project(&mut *conn, project_id).await?.is_empty() {
-        let detail = format!("This project has services of its own. `{file}` needs another project.");
-        return Ok(Some(conflict(detail)));
+    if let Err(why) = ensure_alone(&mut *conn, env.project_id).await {
+        return Ok(Some(why));
     }
-    Ok(ensure_alone(conn, project_id).await.err())
+    for (id, name) in repo::compute::delete_unused_services(&mut *conn, env.project_id).await? {
+        let event = audit
+            .event(Some(env.workspace_id), "service.deleted")
+            .resource(Resource::new("service", id, &name))
+            .project(env.project_id)
+            .meta(json!({ "for": file }));
+        repo::audit::insert(&mut *conn, &event).await?;
+    }
+    if repo::compute::services_of_project(&mut *conn, env.project_id).await?.is_empty() {
+        return Ok(None);
+    }
+    let detail = format!("This project has services of its own. `{file}` needs another project.");
+    Ok(Some(conflict(detail)))
 }
 
 /// Which compose file of its repository a deployment builds, and what counts for that from now on. None: the services
@@ -158,7 +172,7 @@ pub async fn settle(
         return Err(no_previews(&file));
     }
     if before.is_none()
-        && let Some(why) = in_the_way(&mut *conn, env.project_id, app.as_ref(), &file).await?
+        && let Some(why) = in_the_way(&mut *conn, audit, env, app.as_ref(), &file).await?
     {
         return Err(why);
     }
@@ -369,7 +383,7 @@ pub async fn take(conn: &mut PgConnection, state: &AppState, b: &BuildRow, file:
     repo::projects::lock(&mut *conn, b.project_id).await?.ok_or_else(AppError::not_found)?;
     let app = repo::apps::app(&mut *conn, b.project_id).await?;
     let others = repo::apps::compose_file_of(&mut *conn, b.project_id).await?;
-    if others.is_some() || in_the_way(&mut *conn, b.project_id, app.as_ref(), file).await?.is_some() {
+    if others.is_some() || in_the_way(&mut *conn, &AuditCtx::system(), &env, app.as_ref(), file).await?.is_some() {
         return Ok(false);
     }
     put(conn, state, b.project_id, file, &Chosen::default()).await?;
