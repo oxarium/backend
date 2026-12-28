@@ -147,6 +147,7 @@ struct DatabaseRow {
     user_timeout_ms: i32,
     server_timeout_ms: i32,
     realtime: bool,
+    realtime_private_only: bool,
     memory_bytes: i64,
     /// What the DB routers' `pool.data` follows (`crate::db::routes`).
     tier: String,
@@ -171,7 +172,7 @@ async fn build(state: &AppState, generation: i64) -> AppResult<(Vec<u8>, Vec<Uui
         "SELECT d.id, d.ref AS db_ref, d.project_id, d.environment_id, \
                 CASE WHEN e.kind = 'preview' THEN e.name END AS preview, p.ref AS project_ref, p.api_label, \
                 s.schemas, s.max_rows, s.anon_exact_count, s.anon_timeout_ms, s.user_timeout_ms, \
-                s.server_timeout_ms, s.realtime, d.memory_bytes, \
+                s.server_timeout_ms, s.realtime, s.realtime_private_only, d.memory_bytes, \
                 d.tier, n.cpu_millis AS node_cpu_millis, \
                 (i.postgres->>'max_connections')::bigint AS running_max_connections \
            FROM databases d \
@@ -258,6 +259,7 @@ async fn build(state: &AppState, generation: i64) -> AppResult<(Vec<u8>, Vec<Uui
                         "service_role": row.server_timeout_ms,
                     },
                     "realtime": row.realtime,
+                    "realtime_private_only": row.realtime_private_only,
                 },
                 "memory_bytes": row.memory_bytes,
                 "pool_data": pool_data,

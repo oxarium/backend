@@ -25,6 +25,8 @@ pub struct DataApiRow {
     pub server_timeout_ms: i32,
     /// `/realtime/v1` is served too, while the API is on.
     pub realtime: bool,
+    /// Of its channels only the private ones, whose policies say who is in.
+    pub realtime_private_only: bool,
 }
 
 impl DataApiRow {
@@ -45,13 +47,14 @@ impl DataApiRow {
             user_timeout_ms: 8000,
             server_timeout_ms: 8000,
             realtime: false,
+            realtime_private_only: false,
         }
     }
 }
 
 const COLUMNS: &str = "project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, schemas, \
                        auto_rls, server_bypasses_rls, max_rows, anon_exact_count, anon_timeout_ms, user_timeout_ms, \
-                       server_timeout_ms, realtime";
+                       server_timeout_ms, realtime, realtime_private_only";
 
 /// NOTIFY channel of `GET /agent/v1/data/projects` (payload: the new generation).
 pub const GENERATION_CHANNEL: &str = "oxarium_data_generation";
@@ -84,8 +87,9 @@ pub async fn put(conn: &mut PgConnection, row: &DataApiRow) -> Result<(), sqlx::
     sqlx::query(
         "INSERT INTO project_data_api (project_id, enabled, enabled_at, enabled_by_type, enabled_by_id, enabled_by_name, \
                                        schemas, auto_rls, server_bypasses_rls, max_rows, anon_exact_count, \
-                                       anon_timeout_ms, user_timeout_ms, server_timeout_ms, realtime) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                                       anon_timeout_ms, user_timeout_ms, server_timeout_ms, realtime, \
+                                       realtime_private_only) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
          ON CONFLICT (project_id) DO UPDATE SET \
            enabled = EXCLUDED.enabled, enabled_at = EXCLUDED.enabled_at, enabled_by_type = EXCLUDED.enabled_by_type, \
            enabled_by_id = EXCLUDED.enabled_by_id, enabled_by_name = EXCLUDED.enabled_by_name, \
@@ -93,7 +97,7 @@ pub async fn put(conn: &mut PgConnection, row: &DataApiRow) -> Result<(), sqlx::
            server_bypasses_rls = EXCLUDED.server_bypasses_rls, max_rows = EXCLUDED.max_rows, \
            anon_exact_count = EXCLUDED.anon_exact_count, anon_timeout_ms = EXCLUDED.anon_timeout_ms, \
            user_timeout_ms = EXCLUDED.user_timeout_ms, server_timeout_ms = EXCLUDED.server_timeout_ms, \
-           realtime = EXCLUDED.realtime, updated_at = now()",
+           realtime = EXCLUDED.realtime, realtime_private_only = EXCLUDED.realtime_private_only, updated_at = now()",
     )
     .bind(row.project_id)
     .bind(row.enabled)
@@ -110,6 +114,7 @@ pub async fn put(conn: &mut PgConnection, row: &DataApiRow) -> Result<(), sqlx::
     .bind(row.user_timeout_ms)
     .bind(row.server_timeout_ms)
     .bind(row.realtime)
+    .bind(row.realtime_private_only)
     .execute(conn)
     .await
     .map(|_| ())

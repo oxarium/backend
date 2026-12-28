@@ -7192,6 +7192,19 @@ async fn the_data_api_switch_reaches_the_spec() {
         app.patch(&path, auth, json!({ "realtime": on })).await.assert(StatusCode::OK, "");
         assert_eq!(project_spec(&c, &db_ref).await["data_api"].get("realtime"), told);
     }
+    // Its public channels are the service's matter: the agent is not told.
+    assert_eq!(r.body["realtime_private_only"], false);
+    let spec = project_spec(&c, &db_ref).await;
+    for on in [true, false] {
+        let before = snapshot().await["generation"].as_i64();
+        let r = app.patch(&path, auth, json!({ "realtime_private_only": on })).await;
+        r.assert(StatusCode::OK, "");
+        assert_eq!(r.body["realtime_private_only"], on);
+        let after = snapshot().await;
+        assert!(after["generation"].as_i64() > before, "{after}");
+        assert_eq!(after["databases"][0]["settings"]["realtime_private_only"], on);
+    }
+    assert_eq!(project_spec(&c, &db_ref).await, spec);
 
     // A key that came from a browser: a made-up hash and another database's ref tell nobody; this
     // project's key tells its admins once.
@@ -7323,7 +7336,7 @@ async fn the_data_api_switch_reaches_the_spec() {
     .await
     .unwrap();
     let updated = "data_api.updated";
-    let changes = [updated; 5];
+    let changes = [updated; 7];
     assert_eq!(actions, [&["data_api.enabled"][..], &changes, &["data_api.disabled", "data_api.enabled"]].concat());
     c.drop_test_databases().await;
 }
@@ -7374,7 +7387,7 @@ async fn a_tokens_change_of_the_data_api_waits_for_an_admin() {
         asked.body["resource"]["data_api"],
         json!({ "enabled": true, "schemas": ["public"], "auto_rls": true, "server_bypasses_rls": false,
                 "max_rows": 1000, "anon_exact_count": true, "anon_timeout_ms": 3000, "user_timeout_ms": 8000,
-                "server_timeout_ms": 8000, "realtime": false })
+                "server_timeout_ms": 8000, "realtime": false, "realtime_private_only": false })
     );
     assert_eq!(app.get(&path, auth).await.body["enabled"], false);
     assert!(project_spec(&c, &db_ref).await.get("data_api").is_none());
