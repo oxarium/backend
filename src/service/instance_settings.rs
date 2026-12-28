@@ -164,17 +164,19 @@ struct Row {
     updated_by: Option<String>,
 }
 
-async fn rows(db: impl sqlx::PgExecutor<'_>) -> AppResult<Vec<Row>> {
-    Ok(sqlx::query_as(
+/// What is stored. A group that this version does not know belongs to a newer one: it stays there, and takes none of
+/// the others with it.
+async fn rows(db: impl sqlx::PgExecutor<'_>) -> AppResult<Vec<(Group, Row)>> {
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.settings_group, s.vals, s.secrets, s.updated_at, a.email AS updated_by \
            FROM instance_settings s LEFT JOIN accounts a ON a.id = s.updated_by ORDER BY s.settings_group",
     )
     .fetch_all(db)
-    .await?)
+    .await?;
+    Ok(rows.into_iter().filter_map(|row| Some((Group::parse(&row.settings_group)?, row))).collect())
 }
 
-fn open(keyring: &Keyring, row: Row) -> AppResult<(Group, Stored)> {
-    let group = Group::parse(&row.settings_group).ok_or_else(|| AppError::internal("unknown settings group"))?;
+fn open(keyring: &Keyring, group: Group, row: Row) -> AppResult<Stored> {
     let vals = match row.vals {
         Value::Object(map) => map,
         _ => Map::new(),
@@ -189,7 +191,7 @@ fn open(keyring: &Keyring, row: Row) -> AppResult<(Group, Stored)> {
             secrets.insert(field, String::from_utf8(plain).map_err(AppError::internal)?);
         }
     }
-    Ok((group, Stored { vals, secrets, updated_at: row.updated_at, updated_by: row.updated_by }))
+    Ok(Stored { vals, secrets, updated_at: row.updated_at, updated_by: row.updated_by })
 }
 
 /// A group's fields as the variables it stands for.
@@ -227,11 +229,11 @@ pub async fn overlay(
 ) -> AppResult<(BTreeMap<String, String>, Vec<(String, OffsetDateTime)>)> {
     let mut vars = BTreeMap::new();
     let mut applied = Vec::new();
-    for row in rows(db).await? {
-        let (group, stored) = open(keyring, row)?;
+    for (group, row) in rows(db).await? {
         if env_groups.contains(&group.name()) {
             continue;
         }
+        let stored = open(keyring, group, row)?;
         vars.extend(vars_of(group, &stored));
         applied.push((group.name().to_owned(), stored.updated_at));
     }
@@ -345,19 +347,14 @@ fn view(config: &Config, group: Group, stored: Option<&Stored>) -> View {
 }
 
 async fn stored(state: &AppState, group: Group) -> AppResult<Option<Stored>> {
-    for row in rows(&state.db).await? {
-        if row.settings_group == group.name() {
-            return Ok(Some(open(&state.keyring, row)?.1));
-        }
-    }
-    Ok(None)
+    let row = rows(&state.db).await?.into_iter().find(|(of, _)| *of == group);
+    row.map(|(_, row)| open(&state.keyring, group, row)).transpose()
 }
 
 pub async fn list(state: &AppState) -> AppResult<Vec<View>> {
     let mut all = BTreeMap::new();
-    for row in rows(&state.db).await? {
-        let (group, stored) = open(&state.keyring, row)?;
-        all.insert(group.name(), stored);
+    for (group, row) in rows(&state.db).await? {
+        all.insert(group.name(), open(&state.keyring, group, row)?);
     }
     Ok(Group::ALL.into_iter().map(|g| view(&state.config, g, all.get(g.name()))).collect())
 }
