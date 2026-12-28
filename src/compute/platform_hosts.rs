@@ -19,11 +19,11 @@ use crate::state::AppState;
 const ONCE_MORE_S: f64 = 30.0;
 /// After that it is asked for again after as long as it has been known, within these bounds: soon
 /// while its DNS record may be on its way, rarely later. The CA takes five failures an hour.
-const RETRY_FAILED_AT_LEAST_S: f64 = 900.0;
-const RETRY_FAILED_AT_MOST_S: f64 = 86_400.0;
+pub const RETRY_FAILED_AT_LEAST_S: f64 = 900.0;
+pub const RETRY_FAILED_AT_MOST_S: f64 = 86_400.0;
 /// The same for what does not wait a day: an address (its certificate lives six), and a used-up
 /// limit of the name's registered domain, which frees a place every few seconds or minutes.
-const RETRY_SOON_AT_MOST_S: f64 = 3600.0;
+pub const RETRY_SOON_AT_MOST_S: f64 = 3600.0;
 /// Until a name for which no order could be made is looked at again (the next minute's sweep).
 const LATER_S: f64 = 30.0;
 
