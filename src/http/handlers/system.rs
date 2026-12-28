@@ -88,6 +88,9 @@ pub async fn meta(State(state): State<AppState>) -> Json<Meta> {
     if git == Some(Ok(())) {
         features.push("git");
     }
+    if (features.contains(&"builds") || features.contains(&"git")) && crate::apps::on(&state.config) {
+        features.push("compose_builds");
+    }
     features
         .extend(crate::compute::Part::ALL.into_iter().filter(|part| part.on(&state)).map(crate::compute::Part::name));
     if crate::service::github::registered(&state).await {

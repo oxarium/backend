@@ -2589,7 +2589,7 @@ async fn compute_not_ready_without_configuration() {
     assert!(meta.body["registry_host"].is_null(), "{}", meta.text);
     // The parts of Compute that need configuration are named only when usable,
     // and their endpoints say "not on this server", not "not found".
-    for part in ["domains", "logs", "deploys", "registries", "builds", "git", "github"] {
+    for part in ["domains", "logs", "deploys", "registries", "builds", "git", "compose_builds", "github"] {
         assert!(!features.contains(&part), "{features:?}");
     }
     for path in [
