@@ -9,7 +9,8 @@
 //! - `<label>.<APPS_DOMAIN>`, a project's API host: what is called and never
 //!   looked at. GoTrue's calls ([`super::gotrue`]), the hosted sign-in's
 //!   tokens and discovery ([`super::token`]), the server API of auth, billing
-//!   and analytics, the public keys.
+//!   and analytics, the public keys, and the sandboxes of the project's own
+//!   code ([`super::sandboxes`]), these also where nobody signs in.
 
 use std::sync::Arc;
 
@@ -20,9 +21,12 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use http::header::{CACHE_CONTROL, HOST};
 use http::{HeaderValue, StatusCode};
+use tower::ServiceExt;
 use tower_http::catch_panic::CatchPanicLayer;
 
-use crate::enduser::{ApiHost, Tenant, api_label_of_host, api_preview, api_project, browser_key, slug_of_host, tenant};
+use crate::enduser::{
+    ApiHost, Tenant, api_label_of_host, api_preview, api_project, browser_key, sandboxes, slug_of_host, tenant,
+};
 use uuid::Uuid;
 
 use crate::enduser::limits::Flight;
@@ -120,7 +124,8 @@ pub fn router(state: AppState) -> Router {
         .with_state(state.clone());
     // On a project's API host the path's environment is decided once, before
     // routing: the router then sees the path below `/preview/<name>`.
-    let routed = tower::Layer::layer(&from_fn_with_state(state, api_route), inner);
+    let of_apps = sandboxes::router(state.clone());
+    let routed = tower::Layer::layer(&from_fn_with_state((state, of_apps), api_route), inner);
     Router::new().fallback_service(routed)
 }
 
@@ -254,7 +259,7 @@ enum ApiLookup {
 /// Any page may call an API host. That is said here, around everything that
 /// answers, so that a page can read a refusal and a failure too, whichever
 /// layer they come from.
-async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+async fn api_route(State((state, of_apps)): State<(AppState, Router)>, mut req: Request, next: Next) -> Response {
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if host.len() > 255 || !state.config.auth_enabled() {
         return next.run(req).await;
@@ -263,8 +268,19 @@ async fn api_route(State(state): State<AppState>, mut req: Request, next: Next) 
     // Owned: a request's body is not `Sync`, so no reference to it may be
     // held across the lookup.
     let (path, query) = (req.uri().path().to_owned(), req.uri().query().map(str::to_owned));
-    let open = !for_servers_only(split_preview(&path).1);
+    let (preview, rest) = split_preview(&path);
+    let open = !for_servers_only(rest);
     let preflight = open && req.method() == http::Method::OPTIONS;
+    if !preflight
+        && sandboxes::is_one(rest)
+        && let Some(uri) = uri_below(rest, query.as_deref())
+    {
+        *req.uri_mut() = uri;
+        req.extensions_mut().insert(sandboxes::Address { label, preview: preview.map(str::to_owned) });
+        let Ok(mut response) = of_apps.oneshot(req).await;
+        open_to_pages(response.headers_mut(), false);
+        return response;
+    }
     let found = if preflight {
         ApiLookup::Preflight
     } else if is_data_api(&path) {
@@ -337,12 +353,17 @@ pub(crate) async fn api_lookup(
         },
         None => None,
     };
+    let Some(uri) = uri_below(rest, query) else { return Ok(None) };
+    Ok(ApiHost::new(&state.config, project, preview).map(|api| (api, uri)))
+}
+
+/// The URI of a request as the environment whose address it was sent to sees it.
+fn uri_below(rest: &str, query: Option<&str>) -> Option<http::Uri> {
     let uri = match query {
         Some(query) => format!("{rest}?{query}"),
         None => rest.to_owned(),
     };
-    let Ok(uri) = uri.parse::<http::Uri>() else { return Ok(None) };
-    Ok(ApiHost::new(&state.config, project, preview).map(|api| (api, uri)))
+    uri.parse().ok()
 }
 
 /// A request [`api_route`] found a project for. No cookie is read or set
