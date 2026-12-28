@@ -63,6 +63,8 @@ pub struct Compute {
     pub pulls: registry::PullCache,
     /// Images of other registries that compose files name.
     pub images: image_lookup::Images,
+    /// The images that sandboxes were made from by their tags.
+    pub sandbox_tags: crate::sandboxes::images::Tags,
     /// When this process last ran image retention.
     pub retention_ran: std::sync::Mutex<Option<std::time::Instant>>,
     /// The DNS resolver and certificate issuer of custom domains.
