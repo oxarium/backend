@@ -235,7 +235,11 @@ async fn spec(
     // A compose file says itself what there is.
     let services = match compose {
         Some(_) => Vec::new(),
-        None => repo::compute::services_of_project(&mut *conn, b.project_id).await?,
+        None => {
+            let mut services = repo::compute::services_of_project(&mut *conn, b.project_id).await?;
+            choice::over(&mut services, &repo::compute::picked_for(&mut *conn, b.deployment_id).await?);
+            services
+        }
     };
     let has = |maker: ServiceMaker| services.iter().any(|s| s.made_by == maker);
     // The one of a project that named none is one of its services once it was live in production, or once somebody has
