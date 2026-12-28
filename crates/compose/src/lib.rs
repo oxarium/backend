@@ -23,6 +23,9 @@ mod offered;
 mod order;
 mod plan;
 mod postgres;
+mod repository;
+#[cfg(test)]
+mod samples;
 mod secret;
 mod service;
 mod settings;
@@ -41,5 +44,6 @@ pub use plan::{
     Database, DatabaseAccess, Given, Health, Image, ImageHealth, Inside, Mount, Plan, Question, Ready, Reason, Role,
     Service, ServiceFile, Tmpfs, Until, Volume, Wait, Wrong,
 };
+pub use repository::{Fault, FromDockerfile, Repository, RepositoryFile, Unfit};
 pub use secret::Secret;
 pub use settings::{Ask, Kind, Login, Settings, Source, Translation, Version, Web};
