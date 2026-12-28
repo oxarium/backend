@@ -605,6 +605,8 @@ async fn failed(
     let (c, nodes) = (&state.config.compute, repo::builds::nodes(&mut *conn).await?);
     let node = nodes.iter().find(|node| Some(node.id) == b.node_id);
     let detail = match (b.memory_bytes, b.disk_bytes) {
+        // It was not its own limit that ended it, and a second try would have no more.
+        (Some(_), _) if message == OUT_OF_MEMORY && detail.starts_with(ALL_TOGETHER) => builders::used_up_by_all(),
         (Some(had), _) if message == OUT_OF_MEMORY => {
             if b.short_of_bytes.is_none() && node.is_some_and(|node| builders::gets_more(c, node, had)) {
                 repo::builds::set_short_of(&mut *conn, b.deployment_id, had).await?;
