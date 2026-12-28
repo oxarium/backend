@@ -273,6 +273,14 @@ impl Site {
         self.server.app.post(&path, auth, body).await
     }
 
+    /// The approval that a deployment waits for, and what it says.
+    async fn approval(&self, d: &Value) -> (String, String) {
+        let path = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
+        let r = self.server.app.get(&path, self.owner()).await;
+        r.assert(StatusCode::OK, "");
+        (path, r.body["resource"]["detail"].as_str().unwrap().to_owned())
+    }
+
     /// The names of production's variables, and whether builds see them.
     async fn variables(&self) -> Vec<(String, bool)> {
         let path = format!("/v1/environments/{}/variables", self.production);
@@ -654,8 +662,9 @@ async fn what_a_token_says_waits_for_a_person() {
     assert_eq!(d["status"], "awaiting_approval", "{d}");
     assert!(site.variables().await.is_empty() && server.asked().await.names().is_empty());
     assert_eq!(stands_in(app, "Tea or coffee").await, Vec::<String>::new());
-    let approve = format!("/v1/approvals/{}/approve", d["approval_id"].as_str().unwrap());
-    app.post_empty(&approve, owner).await.assert(StatusCode::OK, "");
+    let (approval, words) = site.approval(&d).await;
+    assert!(words.starts_with("Deployment #1 to production: from now on with values for TITLE; "), "{words}");
+    app.post_empty(&format!("{approval}/approve"), owner).await.assert(StatusCode::OK, "");
     site.ready(id).await;
     assert_eq!(site.variables().await, [("TITLE".to_owned(), false)]);
     assert_eq!(server.rest().await.spec("vote")["secret_env"]["TITLE"], "Tea or coffee");
@@ -815,11 +824,22 @@ async fn what_a_token_wants_is_what_the_project_does_after_a_yes() {
     }
 
     // Another file: what somebody has said about the one before is not about that.
-    let said = json!({ "compose_file": OTHER, "settings": { "release": release } });
-    let (id, about, approval) = waits(said, &other, 5).await;
-    let wanted = (OTHER.to_owned(), json!({ "release": release }));
+    let login = json!({ "user": "admin", "password": "hunter2" });
+    let web = json!([{ "service": "vote", "port": 80 }]);
+    let settings = json!({ "login": login, "memory": 400, "release": release, "web": web });
+    let (id, about, approval) = waits(json!({ "compose_file": OTHER, "settings": settings }), &other, 5).await;
+    let wanted = (OTHER.to_owned(), settings);
     assert_eq!(about, wanted);
     assert_eq!(site.app().await.body["file"], FILE);
+    // Whoever says yes reads all that it is for. A list has the beginning of it.
+    let (_, words) = site.approval(&server.deployment(id).await).await;
+    let what = "runs `bin/migrate` before vote starts; from now on with deploy/compose.yml in place of \
+                docker-compose.yml, an address for vote (port 80), 400 MiB of memory, settings for login; result sha256:";
+    assert!(words.contains(what) && !words.contains("hunter2"), "{words}");
+    assert!(words.contains(", worker sha256:") && !words.contains("vote-release"), "{words}");
+    let path = format!("/v1/workspaces/{}/approvals?status=pending", server.owner.workspace_id);
+    let listed = app.get(&path, owner).await.body["data"][0]["resource"]["detail"].as_str().unwrap().to_owned();
+    assert!(listed.starts_with("[the first ") && listed.contains("runs `bin/migrate`"), "{listed}");
     app.post_empty(&format!("{approval}/approve"), owner).await.assert(StatusCode::OK, "");
     let d = site.ready(id).await;
     let ran = d["builds"].as_array().unwrap().iter().any(|b| b["service_name"] == "vote-release");
@@ -877,10 +897,7 @@ async fn a_deployment_begins_without_a_backup_when_somebody_says_so() {
         site.ends(&build, Some(&found), made(&ALL, round)).await;
         let d = server.finish(r.id_at("/id")).await;
         assert_eq!(d["status"], "awaiting_approval", "{d}");
-        let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
-        let seen = app.get(&approval, owner).await;
-        seen.assert(StatusCode::OK, "");
-        let words = seen.body["resource"]["detail"].as_str().unwrap();
+        let (_, words) = site.approval(&d).await;
         assert_eq!(words.contains("without a backup of its disks first"), without, "{words}");
     }
 }

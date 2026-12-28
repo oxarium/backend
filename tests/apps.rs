@@ -2361,8 +2361,8 @@ async fn an_update_is_backed_up_when_a_person_has_said_yes() {
     };
 
     let (_, approval, words) = asks(true).await;
-    let said = "; without a backup of its disks first: there is no way back to what is in them now";
-    assert!(words.ends_with(said), "{words}");
+    let said = ": without a backup of its disks first: there is no way back to what is in them now; ";
+    assert!(words.contains(said), "{words}");
     server.app.post_empty(&format!("{approval}/reject"), &owner.auth).await.assert(StatusCode::OK, "");
 
     let (update, approval, words) = asks(false).await;
@@ -2623,8 +2623,8 @@ async fn beginning_anew_needs_a_yes_in_production() {
     let approval = format!("/v1/approvals/{}", d["approval_id"].as_str().unwrap());
     let seen = server.app.get(&approval, &owner.auth).await;
     let words = seen.body["resource"]["detail"].as_str().unwrap();
-    let said = "; with empty disks, because its own went with a lost server: whoever opens it first owns it";
-    assert!(words.ends_with(said), "{words}");
+    let said = ": with empty disks, because its own went with a lost server: whoever opens it first owns it; ";
+    assert!(words.contains(said), "{words}");
     server.app.post_empty(&format!("{approval}/approve"), &owner.auth).await.assert(StatusCode::OK, "");
     assert_eq!(server.finish(update).await["status"], "ready");
     assert_eq!(server.rest().await.names(), ["db", "web"]);
