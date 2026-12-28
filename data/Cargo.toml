@@ -41,6 +41,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-th
 mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 
 [dev-dependencies]
+# A clock that a test moves by itself.
+tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [profile.release]
