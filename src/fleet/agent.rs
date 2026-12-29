@@ -543,6 +543,9 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
         if !crate::fleet::agent_knows(node.agent_version.as_deref(), crate::fleet::JOINS_SINCE) {
             instances.iter_mut().for_each(|inst| crate::compute::spec::alone(&mut inst.spec));
         }
+        if !crate::fleet::agent_knows(node.agent_version.as_deref(), crate::fleet::COMPOSE_SINCE) {
+            instances.iter_mut().for_each(|inst| crate::compute::spec::port_is_enough(&mut inst.spec));
+        }
         // Leaves out a build whose source is not to be had.
         crate::compute::builds::inject(state, &mut instances).await?;
         let mut apps: Vec<(&mut Value, Uuid)> = instances
