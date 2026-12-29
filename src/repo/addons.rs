@@ -121,13 +121,15 @@ pub struct Beside {
     /// The server where a service of the project itself has a disk, else one of them, else a container of them. `None`:
     /// nothing keeps them anywhere yet.
     pub node_id: Option<Uuid>,
+    /// When the first of them was added.
+    pub since: OffsetDateTime,
 }
 
 /// `None`: the environment has none.
 pub async fn beside(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Option<Beside>, sqlx::Error> {
     sqlx::query_as(
-        "WITH added AS (SELECT inside_id FROM addons WHERE environment_id = $1 AND removed_at IS NULL) \
-         SELECT COALESCE( \
+        "WITH added AS (SELECT id, inside_id FROM addons WHERE environment_id = $1 AND removed_at IS NULL) \
+         SELECT (SELECT min(created_at) FROM projects WHERE id IN (SELECT id FROM added)) AS since, COALESCE( \
            (SELECT node_id FROM service_volumes \
              WHERE environment_id = $1 AND node_id IS NOT NULL AND deleted_at IS NULL ORDER BY id LIMIT 1), \
            (SELECT node_id FROM service_volumes \
