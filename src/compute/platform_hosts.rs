@@ -14,7 +14,10 @@ use crate::names::Names;
 use crate::repo;
 use crate::state::AppState;
 
-/// A failed name is asked for again after as long as it has been known, within these bounds: soon
+/// A name that has failed for the first time is asked for once more after this long (the next
+/// minute's sweep): what stopped it, a name server that did not answer for example, is often over.
+const ONCE_MORE_S: f64 = 30.0;
+/// After that it is asked for again after as long as it has been known, within these bounds: soon
 /// while its DNS record may be on its way, rarely later. The CA takes five failures an hour.
 const RETRY_FAILED_AT_LEAST_S: f64 = 900.0;
 const RETRY_FAILED_AT_MOST_S: f64 = 86_400.0;
@@ -157,15 +160,22 @@ async fn record(state: &AppState, hostname: &str, issued: Issued) -> AppResult<b
         }
         Issued::Failed(reason, detail) => {
             let at_most = if hostnames::is_address(hostname) { RETRY_SOON_AT_MOST_S } else { RETRY_FAILED_AT_MOST_S };
-            failed(state, hostname, reason, &detail, at_most).await
+            failed(state, hostname, reason, &detail, Some(ONCE_MORE_S), at_most).await
         }
-        Issued::Limited(detail) => failed(state, hostname, "rate_limited", &detail, RETRY_SOON_AT_MOST_S).await,
+        Issued::Limited(detail) => failed(state, hostname, "rate_limited", &detail, None, RETRY_SOON_AT_MOST_S).await,
     }
 }
 
-async fn failed(state: &AppState, hostname: &str, reason: &str, detail: &str, at_most_s: f64) -> AppResult<bool> {
+async fn failed(
+    state: &AppState,
+    hostname: &str,
+    reason: &str,
+    detail: &str,
+    once_more_s: Option<f64>,
+    at_most_s: f64,
+) -> AppResult<bool> {
     tracing::warn!(hostname, reason, detail, "platform host certificate failed; the fallback serves it");
-    repo::platform_hosts::failed(&state.db, hostname, reason, RETRY_FAILED_AT_LEAST_S, at_most_s).await?;
+    repo::platform_hosts::failed(&state.db, hostname, reason, once_more_s, RETRY_FAILED_AT_LEAST_S, at_most_s).await?;
     Ok(repo::platform_hosts::clear_challenges(&state.db, hostname).await?)
 }
 
