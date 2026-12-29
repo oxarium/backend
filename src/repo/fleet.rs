@@ -732,13 +732,15 @@ struct DesiredInstanceRow {
     kind: String,
     desired_state: String,
     spec: Value,
+    one_off: bool,
 }
 
 /// The node's instances as stored (postgres specs still lack their secrets,
 /// see `fleet::agent::snapshot`).
 pub async fn snapshot_instances(conn: &mut PgConnection, node_id: Uuid) -> Result<Vec<DesiredInstance>, sqlx::Error> {
     let rows: Vec<DesiredInstanceRow> = sqlx::query_as(
-        "SELECT id, workload_id, generation, kind, desired_state, spec FROM instances WHERE node_id = $1 ORDER BY id",
+        "SELECT id, workload_id, generation, kind, desired_state, spec, one_off FROM instances WHERE node_id = $1 \
+         ORDER BY id",
     )
     .bind(node_id)
     .fetch_all(conn)
@@ -752,6 +754,7 @@ pub async fn snapshot_instances(conn: &mut PgConnection, node_id: Uuid) -> Resul
             kind: r.kind,
             desired_state: r.desired_state,
             spec: r.spec,
+            one_off: r.one_off,
         })
         .collect())
 }

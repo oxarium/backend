@@ -348,10 +348,14 @@ pub async fn settle(
 
     // The database goes first: whoever gives it another password locks it before the variables too.
     if let Some(names) = &wants.database {
+        let there = repo::migrations::environment_database(&mut *conn, env.id).await?.map(|(id, ..)| id);
+        if let Some(id) = there {
+            effects.merge(databases::let_the_app_own(conn, state, id).await?);
+        }
         if wants.has_address(&has) {
             needs.database = Some("there".to_owned());
             asked.extend(names.keys().map(ask));
-        } else if let Some((id, ..)) = repo::migrations::environment_database(&mut *conn, env.id).await? {
+        } else if let Some(id) = there {
             needs.database = Some("there".to_owned());
             needs.made = databases::add_names(conn, state, env.id, id, names).await?;
         } else if state.config.databases.enabled() {

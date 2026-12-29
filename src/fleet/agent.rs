@@ -552,6 +552,8 @@ pub async fn snapshot(state: &AppState, node_id: Uuid) -> AppResult<Option<Vec<u
             .collect();
         crate::compute::spec::inject(state, &mut apps, &envs, &containers, &pull_credentials).await?;
         drop(apps);
+        // The only ones that run once are the commands before a release.
+        instances.iter_mut().filter(|i| i.one_off).for_each(|i| crate::compute::spec::as_migration(&mut i.spec));
 
         let log_tails = crate::compute::logs::desired_tails(state, node_id).await?;
         let prefetch = crate::fleet::prefetch::for_node(state, node_id, node.pool).await?;

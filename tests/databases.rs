@@ -1330,11 +1330,16 @@ async fn restore_into_a_new_database_leaves_the_source_alone() {
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
 
     // No confirmation needed (nothing is lost); an older client's is ignored.
+    // Its app's login is what that of the source is: here one of an older release.
+    let sql = "UPDATE databases SET app_as_owner = false WHERE id = $1 AND app_as_owner";
+    assert_eq!(sqlx::query(sql).bind(id).execute(&app.owner_db).await.unwrap().rows_affected(), 1);
     let r = restore(json!({ "target": { "backup": "base_A" }, "confirm_name": "ignored" })).await;
     r.assert(StatusCode::CREATED, "");
     let fork = r.body.clone();
     let fork_id = uuid_at(&fork, "/id");
     assert_ne!(fork_id, id);
+    let owns = sqlx::query_scalar::<_, bool>("SELECT app_as_owner FROM databases WHERE id = $1").bind(fork_id);
+    assert!(!owns.fetch_one(&app.owner_db).await.unwrap());
     assert_ne!(fork["ref"], db["ref"]);
     assert_eq!(fork["status"], "restoring", "{fork}");
     assert_eq!(fork["tier"], "free");
@@ -6888,6 +6893,40 @@ async fn the_data_apis_list_says_what_switching_on_opens() {
     app.get(&format!("/v1/projects/{project}/data-api/objects?environment_id={prod}&schemas=public,pg_catalog"), auth)
         .await
         .assert(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed");
+    c.drop_test_databases().await;
+}
+
+/// The login of a project's app has the rights of the owner, with the first agent that knows how, until the project says
+/// that row level security binds its server: it does not bind an owner (database.md "The app's own login").
+#[tokio::test]
+async fn the_apps_login_has_the_rights_of_the_owner() {
+    let c = Cluster::start().await;
+    let (app, auth) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(auth, c.owner.workspace_id, "shop").await;
+    let db = c.ready_db(auth, prod).await;
+    let db_ref = db["ref"].as_str().unwrap();
+    let login = async |name: &str| {
+        let spec = project_spec(&c, db_ref).await;
+        let role = spec_role(&spec, name);
+        (role["as_owner"] == true, role["bypass_rls"] == true)
+    };
+    let agent = async |version: &str| {
+        let sql = "UPDATE nodes SET agent_version = $1";
+        sqlx::query(sql).bind(version).execute(&app.owner_db).await.unwrap();
+        controller::respec_learned(&app.state).await;
+    };
+    // An older one would refuse the whole spec.
+    agent("0.7.2").await;
+    assert_eq!((login("app").await, login("readonly").await), ((false, false), (false, true)));
+    agent("0.8.0").await;
+    assert_eq!((login("app").await, login("readonly").await), ((true, false), (false, true)));
+    assert_eq!(login("migration").await, (false, false));
+
+    let path = format!("/v1/projects/{project}/data-api");
+    for (says, its) in [(false, (false, false)), (true, (true, true))] {
+        app.patch(&path, auth, json!({ "server_bypasses_rls": says })).await.assert(StatusCode::OK, "");
+        assert_eq!(login("app").await, its, "{says}");
+    }
     c.drop_test_databases().await;
 }
 

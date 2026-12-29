@@ -605,6 +605,9 @@ pub struct DesiredInstance {
     pub kind: String,
     pub desired_state: String,
     pub spec: Value,
+    /// The command before a release: it runs once. Not for the agent, which reads `restart`.
+    #[serde(skip)]
+    pub one_off: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

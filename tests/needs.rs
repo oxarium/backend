@@ -132,6 +132,31 @@ impl Shop {
         its.unwrap_or_else(|| panic!("{}", r.body))["spec"].clone()
     }
 
+    /// The command before the release of a deployment, as the server is told to run it.
+    async fn runs_once(&self) -> Value {
+        for _ in 0..12 {
+            self.server.settle().await;
+            let r = self.server.node.desired(0, 0).await;
+            r.assert(200, "");
+            let mut instances = r.body["instances"].as_array().unwrap().iter();
+            if let Some(its) = instances.find(|i| i["kind"] == "container" && i["spec"]["restart"] == "never") {
+                assert_eq!(its.get("one_off"), None, "nothing that an agent does not know: {its}");
+                return its["spec"].clone();
+            }
+            self.server.run().await;
+        }
+        panic!("no command before the release");
+    }
+
+    /// How the login `name` of the project's database is to be, as the server is told.
+    async fn login(&self, name: &str) -> Value {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let instances = r.body["instances"].as_array().unwrap();
+        let of = |i: &Value| i["spec"]["roles"].as_array().unwrap().iter().find(|role| role["name"] == name).cloned();
+        instances.iter().find(|i| i["kind"] == "postgres").and_then(of).unwrap_or_else(|| panic!("{name}: {}", r.body))
+    }
+
     async fn names_of_services(&self) -> Value {
         let r = self.server.app.get(&format!("/v1/projects/{}/services", self.project), self.owner()).await;
         r.assert(StatusCode::OK, "");
@@ -359,6 +384,41 @@ async fn a_new_project_gets_its_keys_and_its_database() {
     let gone = json!({ "confirm_name": r.body["ref"] });
     app.delete_json(&format!("/v1/databases/{database}"), shop.owner(), gone).await.assert(StatusCode::NO_CONTENT, "");
     assert_eq!(shop.variables(shop.production).await, [("APP_KEY".to_owned(), false)]);
+}
+
+/// Frameworks change their tables with the login that they are given: the command before a release has the owner's, by
+/// the names that the project has for it, and that of the app may do what the owner may.
+#[tokio::test]
+async fn code_may_change_the_tables_of_its_database() {
+    let shop = Shop::start().await;
+    let (first, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    shop.ends(&build, built(laravel())).await;
+    let once = shop.runs_once().await["secret_env"].clone();
+    let first = shop.ready(first).await;
+    let serves = shop.container(&first).await["secret_env"].clone();
+    let owners = &serves["DATABASE_MIGRATION_URL"];
+    let user = serves["DB_USERNAME"].as_str().unwrap();
+    assert_eq!(user.replace("app.", "migration."), once["DB_USERNAME"].as_str().unwrap());
+    assert!(user.starts_with("app.") && serves["DATABASE_URL"] != *owners, "the app goes on with its own: {user}");
+    assert_eq!((once["DB_PASSWORD"].as_str(), &once["DATABASE_URL"]), (Some(password(owners)), owners));
+    let same = ["APP_KEY", "DATABASE_MIGRATION_URL", "DB_CONNECTION", "DB_DATABASE", "DB_HOST", "DB_PORT"];
+    assert!(same.iter().all(|name| once[name] == serves[name] && !once[name].is_null()));
+    assert_eq!(shop.login("app").await["as_owner"], true);
+    for name in ["migration", "readonly"] {
+        assert_eq!(shop.login(name).await.get("as_owner"), None, "{name}");
+    }
+
+    // A database of an older release gets that with the next deployment, and not before.
+    let db = &shop.server.app.owner_db;
+    for sql in [
+        "UPDATE databases SET app_as_owner = false",
+        "UPDATE instances SET spec = jsonb_set(spec, '{roles,0}', (spec #> '{roles,0}') - 'as_owner') WHERE kind = 'postgres'",
+    ] {
+        sqlx::query(sql).execute(db).await.unwrap();
+    }
+    assert_eq!(shop.login("app").await.get("as_owner"), None);
+    shop.deploys(shop.production, laravel()).await;
+    assert_eq!(shop.login("app").await["as_owner"], true);
 }
 
 /// Code that asks for its own address gets it under the names that it has for it, while it is built and when it runs.

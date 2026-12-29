@@ -923,6 +923,18 @@ pub async fn create_for_code(
     Ok((id, create_project_database(conn, state, audit, env, id, &db_ref, &audit.actor, None).await?))
 }
 
+/// The code of a project makes and changes its tables with the login that it is given (database.md "The app's own
+/// login"). A database of an older release gets that here, with the first deployment whose code asks for one.
+pub async fn let_the_app_own(conn: &mut PgConnection, state: &AppState, id: Uuid) -> AppResult<Effects> {
+    let Some(row) = repo::databases::lock_one(conn, id).await? else { return Ok(Effects::default()) };
+    if row.app_as_owner || row.status == "deleting" {
+        return Ok(Effects::default());
+    }
+    repo::databases::set_app_as_owner(&mut *conn, id, true).await?;
+    let bumped = crate::db::controller::respec(conn, state, id).await?;
+    Ok(Effects { bumped, ..Effects::default() })
+}
+
 /// Deletes the database of an environment that is being removed (an
 /// auto-created preview): no confirmation, backups follow retention.
 pub async fn delete_for_environment(
@@ -1719,6 +1731,7 @@ async fn restore_new_locked(
     let from =
         with_effective(json!({ "database_id": src.id, "ref": src.db_ref, "target": target }), effective.as_deref());
     repo::databases::set_restored_from(&mut *conn, id, &from).await?;
+    repo::databases::set_app_as_owner(&mut *conn, id, src.app_as_owner).await?;
     let meta = json!({
         "target": target,
         "into": { "database_id": id, "ref": db_ref, "environment_id": env.id, "tier": tier },

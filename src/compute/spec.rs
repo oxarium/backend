@@ -344,6 +344,30 @@ fn give(spec: &mut Value, variables: &Value) {
     spec["secret_env"] = variables.clone();
 }
 
+/// The command before a release changes the tables, so wherever the variables have the login of the app it gets the one
+/// that owns them, by the names that the project has for it (compute.md "Migrations and the release command"). Sessions
+/// of its own come with it, which a lock needs, and more time for a statement.
+pub fn as_migration(spec: &mut Value) {
+    let Some(env) = spec.get_mut("secret_env").and_then(Value::as_object_mut) else { return };
+    let owner = env.get("DATABASE_MIGRATION_URL").and_then(Value::as_str).and_then(|url| {
+        let (login, _) = url.strip_prefix("postgres://migration.")?.split_once('@')?;
+        login.split_once(':').map(|(db_ref, password)| (db_ref.to_owned(), password.to_owned()))
+    });
+    let Some((db_ref, password)) = owner else { return };
+    let (app, migration) = (format!("app.{db_ref}"), format!("migration.{db_ref}"));
+    let its = env.values().filter_map(Value::as_str).find_map(|value| {
+        let (_, after) = value.split_once(&format!("{app}:"))?;
+        after.split_once('@').map(|(password, _)| password.to_owned())
+    });
+    // A name without its password is no login.
+    let Some(its) = its.filter(|password| !password.is_empty()) else { return };
+    for value in env.values_mut() {
+        if let Some(text) = value.as_str().filter(|text| text.contains(&app) || text.contains(&its)) {
+            *value = json!(text.replace(&app, &migration).replace(&its, &password));
+        }
+    }
+}
+
 /// Adds `secret_env` and `image_pull` to app instance specs. `envs`: the
 /// sealed snapshots of the deployments the instances belong to;
 /// `containers`: the same of those from compose files; `credentials`: the
@@ -445,6 +469,37 @@ mod tests {
             internal_services: names,
             own_names: names,
             routers,
+        }
+    }
+
+    #[test]
+    fn the_command_before_a_release_has_the_login_of_the_owner() {
+        let at = |login: &str| format!("postgres://{login}@db.oxarium.internal:5432/main");
+        let (own, owners) = (at("app.k3x9p2m7q4r8tz:HisSecret"), at("migration.k3x9p2m7q4r8tz:TheOwners"));
+        let jdbc = |login: &str| format!("jdbc:postgresql://db.oxarium.internal:5432/main?{login}");
+        let env = json!({
+            "DATABASE_URL": own, "DATABASE_MIGRATION_URL": owners,
+            "DB_USERNAME": "app.k3x9p2m7q4r8tz", "DB_PASSWORD": "HisSecret", "DB_HOST": "db.oxarium.internal",
+            "JDBC": jdbc("user=app.k3x9p2m7q4r8tz&password=HisSecret"),
+            "ELSEWHERE": "postgres://app.another:Secret@db.example.com/main", "MODE": "app",
+        });
+        let mut spec = json!({ "image": "x", "secret_env": env });
+        as_migration(&mut spec);
+        let its = json!({
+            "DATABASE_URL": owners, "DATABASE_MIGRATION_URL": owners,
+            "DB_USERNAME": "migration.k3x9p2m7q4r8tz", "DB_PASSWORD": "TheOwners", "DB_HOST": "db.oxarium.internal",
+            "JDBC": jdbc("user=migration.k3x9p2m7q4r8tz&password=TheOwners"),
+            "ELSEWHERE": "postgres://app.another:Secret@db.example.com/main", "MODE": "app",
+        });
+        assert_eq!(spec, json!({ "image": "x", "secret_env": its }));
+
+        // Nothing to do: no database, or an add-on under the name of its address, and a login without a password known.
+        let mut others = env.clone();
+        others["DATABASE_URL"] = json!("mysql://app:Other@shop-mysql:3306/app");
+        for env in [json!({}), json!({ "DATABASE_URL": own }), others] {
+            let mut spec = json!({ "secret_env": env });
+            as_migration(&mut spec);
+            assert_eq!(spec["secret_env"], env);
         }
     }
 

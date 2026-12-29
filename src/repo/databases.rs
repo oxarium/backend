@@ -98,6 +98,8 @@ pub struct DatabaseRow {
     /// Of a project's: the names that its code has for the parts of the address, and the part that each takes
     /// ([`crate::compute::needs::Names`]). The environment has them as variables.
     pub names: sqlx::types::Json<std::collections::BTreeMap<String, String>>,
+    /// Of a project's: its app's login has the rights of the owner (database.md "The app's own login").
+    pub app_as_owner: bool,
     /// Roles whose previous password still works (role → its end, RFC 3339).
     pub previous_until: sqlx::types::Json<std::collections::BTreeMap<String, String>>,
 }
@@ -123,7 +125,7 @@ macro_rules! database_select {
                 d.op_params, d.op_started_at, d.created_at, d.purge_after, d.backup_storage_bytes, d.restored_from, \
                 d.size, d.pitr_days, d.download_days, d.write_limit_bytes, \
                 d.last_client_at, d.reap_at, d.archived_at, d.archived_arch, d.maintenance_window, d.maintenance, \
-                d.traffic, d.names, \
+                d.traffic, d.names, d.app_as_owner, \
                 i.state AS inst_state, i.node_id AS inst_node_id, i.address AS inst_address, \
                 i.postgres AS inst_postgres, n.hostname AS node_hostname, n.health AS node_health, \
                 n.status AS node_status, \
@@ -259,8 +261,8 @@ pub async fn insert(db: impl PgExecutor<'_>, d: &NewDatabase<'_>) -> Result<(), 
     sqlx::query(
         "INSERT INTO databases (id, ref, kind, workspace_id, project_id, environment_id, tier, image, cpu_millis, \
                                 memory_bytes, quota_bytes, sleep_after_s, backup_key_id, backup_key_sealed, \
-                                created_by_type, created_by_id, created_by_name) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                                created_by_type, created_by_id, created_by_name, app_as_owner) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $3 = 'project')",
     )
     .bind(d.id)
     .bind(d.db_ref)
@@ -292,6 +294,15 @@ pub async fn set_names(
     sqlx::query("UPDATE databases SET names = $2 WHERE id = $1")
         .bind(id)
         .bind(sqlx::types::Json(names))
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+pub async fn set_app_as_owner(db: impl PgExecutor<'_>, id: Uuid, owns: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE databases SET app_as_owner = $2 WHERE id = $1")
+        .bind(id)
+        .bind(owns)
         .execute(db)
         .await
         .map(|_| ())

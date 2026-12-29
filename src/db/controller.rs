@@ -138,7 +138,7 @@ pub async fn plan_changed(state: &AppState, workspace_id: Uuid) -> AppResult<()>
 
 /// Maintenance: the database specs of nodes whose agent reports another version than they were
 /// built for. A field that older agents refuse goes only to an agent that knows it
-/// ([`crate::fleet::agent_knows`]: `preview_verifier`, later `data_api`), and nothing else would
+/// ([`crate::fleet::agent_knows`]: `preview_verifier`, later `data_api` and `as_owner`), and nothing else would
 /// build the spec again after the agent's update, so this does, for every such field at once.
 pub async fn respec_learned(state: &AppState) {
     let nodes = match repo::fleet::specs_out_of_date(&state.db, 20).await {
@@ -208,6 +208,10 @@ pub async fn respec(conn: &mut PgConnection, state: &AppState, database_id: Uuid
             data_api_known: crate::fleet::agent_knows(
                 versions.get(&inst.node_id).map(String::as_str),
                 crate::fleet::DATA_API_SINCE,
+            ),
+            as_owner_known: crate::fleet::agent_knows(
+                versions.get(&inst.node_id).map(String::as_str),
+                crate::fleet::AS_OWNER_SINCE,
             ),
             data_api: data_api.as_ref(),
             apps: &apps,
@@ -305,6 +309,10 @@ pub(super) async fn create_instance(
         data_api_known: crate::fleet::agent_knows(
             versions.get(&node_id).map(String::as_str),
             crate::fleet::DATA_API_SINCE,
+        ),
+        as_owner_known: crate::fleet::agent_knows(
+            versions.get(&node_id).map(String::as_str),
+            crate::fleet::AS_OWNER_SINCE,
         ),
         data_api: data_api.as_ref(),
         apps: &apps,

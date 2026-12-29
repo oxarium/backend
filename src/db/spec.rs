@@ -190,6 +190,8 @@ pub struct SpecInput<'a> {
     /// ([`crate::fleet::DATA_API_SINCE`]). Without it neither is sent: an older agent refuses the
     /// whole spec for an unknown field.
     pub data_api_known: bool,
+    /// The node's agent knows `roles[].as_owner` ([`crate::fleet::AS_OWNER_SINCE`]).
+    pub as_owner_known: bool,
     /// The project's Data API setting (project databases only).
     pub data_api: Option<&'a DataApiRow>,
     /// The databases of the apps in it (the kind `apps` only).
@@ -244,6 +246,14 @@ pub fn build(input: &SpecInput<'_>) -> Value {
                 };
             if bypass {
                 role["bypass_rls"] = json!(true);
+            }
+            // The rights of the owner, unless the project has said that row level security binds its server: it does not
+            // bind an owner.
+            if cred.role == "app"
+                && (project_db && input.as_owner_known && db.app_as_owner)
+                && input.data_api.is_none_or(|s| s.server_bypasses_rls != Some(false))
+            {
+                role["as_owner"] = json!(true);
             }
             roles.push(role);
         }
