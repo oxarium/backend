@@ -114,11 +114,6 @@ impl RoutesHub {
         *self.generation.borrow()
     }
 
-    /// The newest one that this replica knows of.
-    pub fn latest(&self) -> i64 {
-        *self.generation.borrow()
-    }
-
     pub fn subscribe(&self) -> (watch::Receiver<i64>, usize) {
         let waiting = self.generation.receiver_count();
         (self.generation.subscribe(), waiting)

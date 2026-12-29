@@ -256,7 +256,6 @@ async fn http_router_routes(
 ) -> AppResult<Response> {
     let (since, wait) = query.parse()?;
     crate::compute::ensure_enabled(&state)?;
-    state.compute.routes_taken.note(router, since);
     // One that has just started has no routes, and serves nobody.
     if since > 0 {
         state.compute.reached.has(router, since);

@@ -9,7 +9,6 @@
 //! shared by every router's long-poll; rows are streamed and serialized as
 //! they arrive, so memory is about one copy of the body.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +17,6 @@ use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::Connection;
 use time::OffsetDateTime;
-use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::analytics::Chunk;
@@ -37,10 +35,6 @@ use crate::state::AppState;
 
 /// Waiting long-polls per replica (routers are few; this bounds abuse).
 const MAX_WAITERS: usize = 256;
-/// A router asks again within a minute. One that has not is no more.
-const ROUTER_SILENT: Duration = Duration::from_secs(90);
-/// So long somebody waits at most until the routers have a change: usually some hundredths of a second.
-const TAKEN_WITHIN: Duration = Duration::from_secs(2);
 /// compute.md "The HTTP router", limits.
 const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 /// The same of an app from the store or a compose file: it is made for people's films, photos and archives, and sets
@@ -916,37 +910,9 @@ pub async fn routes(
     Ok(Routes::State(snapshot(state).await?))
 }
 
-/// Which snapshot each router has, by its instance, and when it has said so: it asks for what comes after that one. Of
-/// those that ask this replica.
-#[derive(Default)]
-pub struct Taken(watch::Sender<HashMap<Uuid, (i64, Instant)>>);
-
-impl Taken {
-    /// A router asks for what comes after `since`. One that has nothing yet leads nobody anywhere.
-    pub fn note(&self, router: Uuid, since: i64) {
-        self.0.send_modify(|taken| {
-            taken.retain(|_, (_, at)| at.elapsed() < ROUTER_SILENT);
-            if since > 0 {
-                taken.insert(router, (since, Instant::now()));
-            } else {
-                taken.remove(&router);
-            }
-        });
-    }
-
-    /// Waits until all of them have this one or a later one, but not long.
-    async fn by_all(&self, generation: i64) {
-        let mut taken = self.0.subscribe();
-        let by_all =
-            taken.wait_for(|taken| taken.values().all(|(has, at)| *has >= generation || at.elapsed() >= ROUTER_SILENT));
-        // One of them may have just gone.
-        let _ = tokio::time::timeout(TAKEN_WITHIN, by_all).await;
-    }
-}
-
-/// Waits until the routers have what was committed before this call.
+/// Waits until the routers have what was committed before this call, but not long.
 pub async fn taken(state: &AppState) {
-    state.compute.routes_taken.by_all(state.compute.routes.latest()).await;
+    state.compute.reached.by_all(state.compute.routes.newest()).await;
 }
 
 /// Re-reads the generation when routers wait (lost notifications).
