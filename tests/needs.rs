@@ -458,7 +458,7 @@ async fn code_may_change_the_tables_of_its_database() {
     assert_eq!(shop.login("app").await["as_owner"], true);
 }
 
-/// Nobody knows what new code needs: until a version of it serves, it gets twice the memory that it has run out of.
+/// Nobody knows what new code needs: a version that does not serve yet gets twice the memory that it has run out of.
 #[tokio::test]
 async fn new_code_that_runs_out_of_memory_gets_more() {
     let shop = Shop::start().await;
@@ -480,18 +480,33 @@ async fn new_code_that_runs_out_of_memory_gets_more() {
     assert_eq!((mib(&shop.container(&first).await), shop.has().await), (1024, 1024));
     let audit = format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id);
     let audit = shop.server.app.get(&audit, shop.owner()).await.text;
-    assert_eq!(audit.matches("service.updated").count(), 2, "{audit}");
+    assert_eq!(audit.matches("service.updated").count(), 1, "{audit}");
 
-    // What has served has the size that its owner wants.
+    // The next version may need more again. The one that serves stays as it is meanwhile.
+    let second = shop.builds(shop.owner(), shop.production, json!({}), json!({})).await;
+    assert_eq!(mib(&shop.starts_next(second).await), 1024);
+    shop.runs_out(true);
+    shop.server.run().await;
+    assert_eq!((mib(&shop.starts_next(second).await), shop.has().await), (2048, 1024));
+    shop.runs_out(false);
+    shop.ready(second).await;
+    assert_eq!(shop.has().await, 2048);
+
+    // A size that somebody has set stays.
+    let web = shop.server.services(shop.production).await[0].clone();
+    let path = format!("/v1/environments/{}/services/{}", shop.production, web["service_id"].as_str().unwrap());
+    let size = json!({ "cpu_millis": web["resources"]["cpu_millis"], "memory_bytes": 512 << 20 });
+    let r = shop.server.app.patch(&path, shop.owner(), json!({ "resources": size })).await;
+    r.assert(StatusCode::OK, "");
     shop.runs_out(true);
     for (needs, detail) in [
-        (laravel(), "the release command ran out of memory: it has 1024 MiB, as much as the service"),
-        (json!({}), "service `web`: out of memory (exit code 137)"),
+        (laravel(), "the release command ran out of memory: it has 512 MiB, as much as the service"),
+        (json!({}), "service `web`: out of memory (exit code 137). It had 512 MiB."),
     ] {
         let next = shop.builds(shop.owner(), shop.production, json!({}), needs).await;
         let d = shop.server.finish(next).await;
         assert_eq!((&d["status"], &d["status_detail"]), (&json!("failed"), &json!(detail)), "{d}");
-        assert_eq!(shop.has().await, 1024);
+        assert_eq!(shop.has().await, 512);
     }
 }
 
@@ -506,8 +521,9 @@ async fn memory_grows_no_further_than_there_is_room() {
         shop.runs_out(true);
         let id = shop.builds(shop.owner(), shop.production, json!({}), json!({})).await;
         let d = shop.server.finish(id).await;
-        assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
-        assert_eq!(shop.has().await, most);
+        let detail = format!("service `web`: out of memory (exit code 137). It had {most} MiB.");
+        assert_eq!((&d["status_message"], &d["status_detail"]), (&json!("unhealthy"), &json!(detail)), "{d}");
+        assert_eq!(shop.has().await, 256, "no version of it has served");
     }
 }
 

@@ -985,6 +985,7 @@ async fn release_command(
                 return fail(conn, cx, cap, world, d, "release_command_failed", &detail).await.map(Some);
             };
             let config = ServiceConfig::from_stored(&s.config);
+            let rt = &as_released(rt, s, &config);
             let image = s.image.as_deref().unwrap_or_default();
             let runtime = s.runtime.as_deref().unwrap_or(spec::CONTAINER_RUNTIME);
             let id = Uuid::now_v7();
@@ -1420,16 +1421,23 @@ fn wanted(rt: &RuntimeRow, config: &ServiceConfig, in_release: bool) -> usize {
     }
 }
 
-/// A runtime as a deployment of a compose file is about to make it: the file says what the service is
-/// and what an instance counts. Until the switch the row says it of what serves.
+/// A runtime as a deployment is about to make it: a compose file says what the service is and what an instance counts,
+/// and other code may have run out of memory ([`grows`]). Until the switch the row says it of what serves.
 fn as_released(rt: &RuntimeRow, s: &DeploymentServiceRow, config: &ServiceConfig) -> RuntimeRow {
     let mut rt = rt.clone();
     if let Some(compose) = &config.compose {
         rt.kind = s.kind;
         rt.cpu_millis = compose.cpu_millis;
         rt.memory_bytes = compose.memory_bytes;
+    } else if let Some(memory) = grown(&rt, s) {
+        rt.memory_bytes = memory;
     }
     rt
+}
+
+/// What the new version of a service needs, unless somebody has set its size.
+fn grown(rt: &RuntimeRow, s: &DeploymentServiceRow) -> Option<i64> {
+    s.memory_bytes.filter(|_| !rt.memory_chosen)
 }
 
 fn report(i: &AppInstanceRow) -> Report<'_> {
@@ -1615,7 +1623,13 @@ async fn release_step(
             switch(conn, cx, cap, world, d, &services).await?;
             Ok(true)
         }
-        Step::Fail { message, detail } => fail(conn, cx, cap, world, d, message, &detail).await,
+        Step::Fail { message, mut detail } => {
+            let full = world.instances.iter().filter(|i| i.deployment_id == d.id && ran_out(i));
+            if let Some(had) = full.map(|i| i.memory_bytes >> 20).max() {
+                detail = format!("{detail}. It had {had} MiB.");
+            }
+            fail(conn, cx, cap, world, d, message, &detail).await
+        }
     }
 }
 
@@ -1624,10 +1638,10 @@ fn ran_out(i: &AppInstanceRow) -> bool {
     i.current() && i.app.as_ref().and_then(|app| app.get("last_exit")).and_then(Value::as_str) == Some("oom")
 }
 
-/// A container of a service that has never served here ran out of memory, or the command before its release did: nobody
-/// knows yet how much it needs. On a server of one's own the service gets twice as much, as far as there is room, and
-/// `inst` goes, for one of the new size. `false`: it stays as it is. Once a version serves, its owner alone sets the size,
-/// as the file of an app does for its services.
+/// A container of a version that does not serve yet ran out of memory, or the command before its release did: nobody
+/// knew how much the new code needs. On a server of one's own it gets twice as much, as far as there is room, and `inst`
+/// goes, for one of the new size. `false`: it stays as it is. The service has that size once the version serves
+/// ([`switch`]). A size that somebody has set stays, and so does the one in the file of an app.
 async fn grows(
     conn: &mut PgConnection,
     cx: &mut Cx<'_>,
@@ -1637,9 +1651,11 @@ async fn grows(
     inst: &AppInstanceRow,
 ) -> AppResult<bool> {
     let its_own = cx.state.config.console.edition == Edition::SelfHost && d.app_source_id.is_none();
-    let new = world.runtime(inst.service_id).filter(|rt| its_own && rt.deployment_id.is_none() && ran_out(inst));
-    let Some(rt) = new.filter(|rt| rt.memory_bytes <= GROWS_TO / 2) else { return Ok(false) };
-    let (had, memory) = (rt.memory_bytes, rt.memory_bytes * 2);
+    let may_grow = |rt: &&RuntimeRow| its_own && !rt.memory_chosen && ran_out(inst);
+    let (had, memory) = (inst.memory_bytes, inst.memory_bytes * 2);
+    // Files are served with less than the service has, and always with as much.
+    let in_bounds = |rt: &&RuntimeRow| rt.memory_bytes <= had && memory <= GROWS_TO;
+    let Some(rt) = world.runtime(inst.service_id).filter(may_grow).filter(in_bounds) else { return Ok(false) };
     match compute::fits_on_the_server(conn, rt, rt.replicas, rt.cpu_millis, memory, rt.sleep_after_s).await {
         Ok(()) => {}
         Err(full) if full.status().is_client_error() => return Ok(false),
@@ -1648,6 +1664,21 @@ async fn grows(
     let its = |i: &&AppInstanceRow| i.deployment_id == d.id && i.service_id == rt.service_id;
     let its: Vec<&AppInstanceRow> = world.instances.iter().chain(&world.one_offs).filter(its).collect();
     remove_instances(conn, cx, cap, &its).await?;
+    repo::compute::set_memory_of_version(&mut *conn, d.id, rt.service_id, memory).await?;
+    let (name, had, has) = (&rt.service_name, had >> 20, memory >> 20);
+    let line = format!("`{name}` ran out of memory with {had} MiB. It gets {has} MiB and starts again.");
+    cx.effects.said.push((world.env.id, d.id, line));
+    Ok(true)
+}
+
+/// The version that needed more memory serves: the service has as much from now on.
+async fn has_grown(
+    conn: &mut PgConnection,
+    world: &World,
+    d: &DeploymentRow,
+    rt: &RuntimeRow,
+    memory: i64,
+) -> AppResult<()> {
     repo::compute::set_memory(&mut *conn, rt.id, memory).await?;
     let ctx = AuditCtx::system();
     let event = ctx
@@ -1661,10 +1692,7 @@ async fn grows(
             "change": { "memory_bytes": memory },
         }));
     repo::audit::insert(&mut *conn, &event).await?;
-    let (name, had, has) = (&rt.service_name, had >> 20, memory >> 20);
-    let line = format!("`{name}` ran out of memory with {had} MiB. It gets {has} MiB and starts again.");
-    cx.effects.said.push((world.env.id, d.id, line));
-    Ok(true)
+    Ok(())
 }
 
 /// What was added to a preview was made with it, and the first code that is deployed there expects to find it
@@ -1991,6 +2019,8 @@ async fn switch(
         if let Some(compose) = &config.compose {
             let (cpu, memory) = (compose.cpu_millis, compose.memory_bytes);
             repo::compute::set_runtime_of_file(&mut *conn, rt, s.kind, cpu, memory).await?;
+        } else if let Some(memory) = grown(rt, s) {
+            has_grown(conn, world, d, rt, memory).await?;
         }
         if config.disks.is_some() && rt.replicas > 1 {
             repo::compute::run_once(&mut *conn, rt.id).await?;

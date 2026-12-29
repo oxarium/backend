@@ -374,6 +374,8 @@ pub struct RuntimeRow {
     pub replicas: i32,
     pub cpu_millis: i32,
     pub memory_bytes: i64,
+    /// Somebody has set it: no version of the code changes it.
+    pub memory_chosen: bool,
     pub sleep_after_s: Option<i32>,
     pub public: bool,
     pub sandbox: Option<String>,
@@ -398,9 +400,9 @@ pub struct RuntimeRow {
 macro_rules! runtime_select {
     () => {
         "SELECT r.id, r.service_id, r.environment_id, r.project_id, s.name AS service_name, r.label, s.kind, r.tier, \
-                r.replicas, r.cpu_millis, r.memory_bytes, r.sleep_after_s, r.public, r.sandbox, r.deployment_id, \
-                r.image, r.runtime, r.config, r.route_status, r.status_message, r.variables_version, \
-                st.last_request_at, r.size, r.size_pending, r.pause_at, r.paused_at \
+                r.replicas, r.cpu_millis, r.memory_bytes, r.memory_chosen, r.sleep_after_s, r.public, r.sandbox, \
+                r.deployment_id, r.image, r.runtime, r.config, r.route_status, r.status_message, \
+                r.variables_version, st.last_request_at, r.size, r.size_pending, r.pause_at, r.paused_at \
          FROM service_runtimes r JOIN services s ON s.id = r.service_id \
          LEFT JOIN http_service_stats st ON st.runtime_id = r.id "
     };
@@ -483,6 +485,27 @@ pub struct RuntimeSettings<'a> {
 pub async fn set_memory(db: impl PgExecutor<'_>, id: Uuid, bytes: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE service_runtimes SET memory_bytes = $2, updated_at = now() WHERE id = $1")
         .bind(id)
+        .bind(bytes)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Somebody has set how much memory it has.
+pub async fn chose_memory(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET memory_chosen = true WHERE id = $1").bind(id).execute(db).await.map(|_| ())
+}
+
+/// What a version needs that does not serve yet: more than its service has.
+pub async fn set_memory_of_version(
+    db: impl PgExecutor<'_>,
+    deployment_id: Uuid,
+    service_id: Uuid,
+    bytes: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployment_services SET memory_bytes = $3 WHERE deployment_id = $1 AND service_id = $2")
+        .bind(deployment_id)
+        .bind(service_id)
         .bind(bytes)
         .execute(db)
         .await
@@ -1441,12 +1464,14 @@ pub struct DeploymentServiceRow {
     pub config: Value,
     pub phase: String,
     pub phase_since: Option<OffsetDateTime>,
+    /// More than the service had when it ran out: the service gets it when the version serves.
+    pub memory_bytes: Option<i64>,
 }
 
 macro_rules! deployment_service_columns {
     () => {
         "deployment_id, service_id, service_name, kind, state, location, builder, framework, \
-     runtime, start, image, image_bytes, duration_ms, reused, strategy, config, phase, phase_since"
+     runtime, start, image, image_bytes, duration_ms, reused, strategy, config, phase, phase_since, memory_bytes"
     };
 }
 

@@ -1140,6 +1140,9 @@ async fn apply_change(
         },
     )
     .await?;
+    if change.memory_bytes.is_some() {
+        repo::compute::chose_memory(&mut *conn, rt.id).await?;
+    }
     // A size applied now ends any pending add-on; a pending one keeps the size.
     if change.size.is_some() || change.size_pending.is_some() {
         let size = change.size.as_deref().or(rt.size.as_deref());
