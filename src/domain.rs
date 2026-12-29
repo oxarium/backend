@@ -275,8 +275,10 @@ impl FromIterator<Scope> for ScopeSet {
 
 impl TryFrom<Vec<String>> for ScopeSet {
     type Error = String;
+    /// A name that this version does not know gives no right. A token has one after a step back from the version that
+    /// made it, and keeps its others.
     fn try_from(values: Vec<String>) -> Result<Self, Self::Error> {
-        values.iter().map(|v| Scope::parse(v).ok_or_else(|| format!("unknown scope `{v}`"))).collect()
+        Ok(values.iter().filter_map(|v| Scope::parse(v)).collect())
     }
 }
 
@@ -546,7 +548,8 @@ mod tests {
         assert_eq!(ScopeSet::from_iter([Scope::ProjectsRead, Scope::AuditRead]).implied_role(), Role::Admin);
         assert_eq!(ScopeSet::from_iter([]).implied_role(), Role::Viewer);
         assert_eq!(ScopeSet::try_from(vec!["projects:read".to_owned()]).map(|s| s.implied_role()), Ok(Role::Viewer));
-        assert!(ScopeSet::try_from(vec!["root".to_owned()]).is_err());
+        let of_later = vec!["root".to_owned(), "projects:read".to_owned()];
+        assert_eq!(ScopeSet::try_from(of_later).map(ScopeSet::to_vec), Ok(vec![Scope::ProjectsRead]));
         assert_eq!(ScopeSet::all().to_vec().len(), 18);
         assert!(Role::Viewer.grantable_scopes().contains(Scope::DeploymentsRead));
         assert!(!Role::Viewer.grantable_scopes().contains(Scope::LogsRead));

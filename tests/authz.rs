@@ -467,6 +467,24 @@ async fn tokens_cannot_exceed_their_creator() {
     assert_eq!(fields, vec!["name", "scopes[1]", "expires_in_days"]);
 }
 
+/// After a step back to this version a token may have a right that only the newer one knows. It keeps its others, and
+/// the list of all tokens opens.
+#[tokio::test]
+async fn a_right_of_a_newer_version_counts_for_nothing() {
+    let app = TestApp::spawn().await;
+    let owner = app.setup_owner().await;
+    let ws = owner.workspace_id;
+    let (id, token) = app.create_token(&owner.auth, ws, &["projects:read"], None).await;
+    sqlx::query("UPDATE api_tokens SET scopes = scopes || '{later:run}' WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.get(&format!("/v1/workspaces/{ws}/projects"), &token).await.assert(StatusCode::OK, "");
+    let r = app.get(&format!("/v1/workspaces/{ws}/tokens"), &owner.auth).await;
+    assert_eq!(r.body["data"][0]["scopes"], json!(["projects:read"]), "{}", r.text);
+}
+
 fn raw(method: Method, path: &str, cookie: &str) -> http::request::Builder {
     Request::builder().method(method).uri(path).header(COOKIE, format!("sid={cookie}"))
 }
