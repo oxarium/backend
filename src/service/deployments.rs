@@ -785,6 +785,9 @@ fn as_built(config: &Value, built: Option<&BuiltService>) -> Value {
         if !built.address.is_empty() {
             keys.insert("address".to_owned(), json!(built.address));
         }
+        if built.builder.as_deref().is_some_and(|builder| builder != "dockerfile") {
+            keys.insert("template".to_owned(), json!(true));
+        }
     }
     config
 }

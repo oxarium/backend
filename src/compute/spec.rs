@@ -132,16 +132,24 @@ pub fn build(i: &SpecInput<'_>) -> Value {
 
     let routed = i.kind.routed();
     let health = i.config.health.clone().unwrap_or_default();
+    // An image of somebody's own may have a web server in front of the app, which is there before it: once the port is
+    // open, `/` is asked until the app answers. A compose file has its own word for that.
+    let own = !is_static && !i.config.template && i.config.compose.is_none();
+    let behind = own && health.path.is_none();
     let health = routed.then(|| {
-        json!({
+        let mut health = json!({
             // `null`: a TCP accept on the port. Static services answer `/`.
-            "http_path": if is_static { Some("/".to_owned()) } else { health.path.clone() },
+            "http_path": if is_static || behind { Some("/".to_owned()) } else { health.path.clone() },
             "port": port,
             "interval_s": health.interval_s.unwrap_or(10),
             "timeout_s": health.timeout_s.unwrap_or(2),
             "failure_threshold": HEALTH_FAILURE_THRESHOLD,
             "start_timeout_s": health.start_timeout_s.unwrap_or(60),
-        })
+        });
+        if behind {
+            health["until_ready"] = json!(true);
+        }
+        health
     });
     let ports = if routed { json!([{ "name": "http", "container_port": port, "protocol": "tcp" }]) } else { json!([]) };
 
@@ -269,6 +277,14 @@ pub fn alone(spec: &mut Value) {
         && let Some(spec) = spec.as_object_mut()
     {
         spec.remove("stack");
+    }
+}
+
+/// What an agent gets that does not know `health.until_ready`: the open port is enough.
+pub fn port_is_enough(spec: &mut Value) {
+    let Some(health) = spec.get_mut("health").and_then(Value::as_object_mut) else { return };
+    if health.remove("until_ready").is_some() {
+        health.insert("http_path".to_owned(), Value::Null);
     }
 }
 
@@ -437,6 +453,7 @@ pub async fn inject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute::config::Health;
 
     fn input<'a>(
         config: &'a ServiceConfig,
@@ -659,7 +676,7 @@ mod tests {
         assert_eq!(spec["env"]["OXARIUM_SERVICE_URL"], "https://api-p4k9x2m7qa.apps.example.com");
         assert_eq!(spec["resources"], json!({ "cpu_millis": 250, "memory_bytes": 268_435_456 }));
         assert_eq!(spec["ports"], json!([{ "name": "http", "container_port": 8080, "protocol": "tcp" }]));
-        assert_eq!(spec["health"]["http_path"], Value::Null);
+        assert_eq!((&spec["health"]["http_path"], &spec["health"]["until_ready"]), (&json!("/"), &json!(true)));
         assert_eq!(spec["health"]["start_timeout_s"], 60);
         assert_eq!(spec["restart"], "always");
         assert_eq!(spec["stop_grace_s"], 10);
@@ -676,6 +693,37 @@ mod tests {
         assert!(spec.get("image_pull").is_none());
         assert!(spec.get("command").is_none());
         assert_eq!(env_source(&spec), Some(Uuid::from_u128(5)));
+    }
+
+    /// Somebody's own image may have a web server in front of the app. Our templates have none, and who has named a path
+    /// has said what is asked.
+    #[test]
+    fn who_is_asked_whether_it_is_ready() {
+        let routers = Routers::default();
+        let asked = |config: &ServiceConfig, runtime| {
+            let spec = build(&SpecInput { runtime, ..input(config, &routers, &[], ServiceKind::Web) });
+            (spec["health"]["http_path"].clone(), spec["health"].get("until_ready").is_some())
+        };
+        let path = |path: &str| {
+            let health = Health { path: Some(path.to_owned()), ..Health::default() };
+            ServiceConfig { health: Some(health), ..ServiceConfig::default() }
+        };
+        let template = ServiceConfig { template: true, ..ServiceConfig::default() };
+        assert_eq!(asked(&ServiceConfig::default(), CONTAINER_RUNTIME), (json!("/"), true));
+        assert_eq!(asked(&template, CONTAINER_RUNTIME), (Value::Null, false));
+        assert_eq!(asked(&path("/up"), CONTAINER_RUNTIME), (json!("/up"), false));
+        assert_eq!(asked(&ServiceConfig::default(), STATIC_RUNTIME), (json!("/"), false));
+
+        let mut spec = build(&input(&path("/up"), &routers, &[], ServiceKind::Web));
+        port_is_enough(&mut spec);
+        assert_eq!(spec["health"]["http_path"], "/up", "an older agent knows this one");
+        let mut spec = build(&input(&template, &routers, &[], ServiceKind::Web));
+        let same = spec.clone();
+        port_is_enough(&mut spec);
+        assert_eq!(spec, same);
+        let mut spec = build(&input(&ServiceConfig::default(), &routers, &[], ServiceKind::Web));
+        port_is_enough(&mut spec);
+        assert_eq!(spec["health"], same["health"]);
     }
 
     /// Only a self-hosted server has an `edge`: its public names lead to its own address.

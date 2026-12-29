@@ -70,6 +70,10 @@ pub struct ServiceConfig {
     /// deployment, for that one only ([`crate::compute::needs::own_address`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<BTreeMap<String, String>>,
+    /// Its image is made by one of the builder's templates, which start the server itself: when the port is open, it is
+    /// ready. Set as `address` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub template: bool,
     /// Set for the services of a compose file, by its deployments only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<Box<Compose>>,
@@ -1071,6 +1075,8 @@ service = "api"
         // Nor what a build finds out for its own deployment.
         let text = "[services.web]\nkind = \"web\"\naddress = { APP_URL = \"url\" }\n";
         assert_eq!(rejected(text).key.as_deref(), Some("services.web.address"));
+        let text = "[services.web]\nkind = \"web\"\ntemplate = true\n";
+        assert_eq!(rejected(text).key.as_deref(), Some("services.web.template"));
 
         let compose = Compose {
             name: "My_App".into(),
