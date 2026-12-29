@@ -69,6 +69,8 @@ const PULL_RECHECK_S: f64 = 30.0;
 const BACKUP_RECHECK_S: f64 = 60.0;
 /// How far the memory of a service grows by itself ([`grows`]).
 const GROWS_TO: i64 = 2 << 30;
+/// How long a container that serves counts as new: what it runs out of until then, nobody could know before.
+const SETTLES: time::Duration = time::Duration::minutes(10);
 /// How long the first deployment of a preview waits until what was added to the preview runs.
 const ADDON_WAIT: time::Duration = time::Duration::minutes(5);
 
@@ -1435,9 +1437,9 @@ fn as_released(rt: &RuntimeRow, s: &DeploymentServiceRow, config: &ServiceConfig
     rt
 }
 
-/// What the new version of a service needs, unless somebody has set its size.
+/// What the new version of a service needs, unless somebody has set its size or it has as much by now.
 fn grown(rt: &RuntimeRow, s: &DeploymentServiceRow) -> Option<i64> {
-    s.memory_bytes.filter(|_| !rt.memory_chosen)
+    s.memory_bytes.filter(|memory| !rt.memory_chosen && *memory > rt.memory_bytes)
 }
 
 fn report(i: &AppInstanceRow) -> Report<'_> {
@@ -1650,45 +1652,60 @@ async fn grows(
     d: &DeploymentRow,
     inst: &AppInstanceRow,
 ) -> AppResult<bool> {
-    let its_own = cx.state.config.console.edition == Edition::SelfHost && d.app_source_id.is_none();
-    let may_grow = |rt: &&RuntimeRow| its_own && !rt.memory_chosen && ran_out(inst);
-    let (had, memory) = (inst.memory_bytes, inst.memory_bytes * 2);
-    // Files are served with less than the service has, and always with as much.
-    let in_bounds = |rt: &&RuntimeRow| rt.memory_bytes <= had && memory <= GROWS_TO;
-    let Some(rt) = world.runtime(inst.service_id).filter(may_grow).filter(in_bounds) else { return Ok(false) };
-    match compute::fits_on_the_server(conn, rt, rt.replicas, rt.cpu_millis, memory, rt.sleep_after_s).await {
-        Ok(()) => {}
-        Err(full) if full.status().is_client_error() => return Ok(false),
-        Err(error) => return Err(error),
-    }
+    let Some(rt) = world.runtime(inst.service_id).filter(|_| d.app_source_id.is_none()) else { return Ok(false) };
+    let Some(memory) = twice_as_much(conn, cx.state, rt, inst).await? else { return Ok(false) };
     let its = |i: &&AppInstanceRow| i.deployment_id == d.id && i.service_id == rt.service_id;
     let its: Vec<&AppInstanceRow> = world.instances.iter().chain(&world.one_offs).filter(its).collect();
     remove_instances(conn, cx, cap, &its).await?;
     repo::compute::set_memory_of_version(&mut *conn, d.id, rt.service_id, memory).await?;
-    let (name, had, has) = (&rt.service_name, had >> 20, memory >> 20);
-    let line = format!("`{name}` ran out of memory with {had} MiB. It gets {has} MiB and starts again.");
-    cx.effects.said.push((world.env.id, d.id, line));
+    cx.effects.said.push((world.env.id, d.id, gets_more(rt, inst, memory)));
     Ok(true)
+}
+
+/// What the service of a container that ran out of memory gets instead, if it may have more.
+async fn twice_as_much(
+    conn: &mut PgConnection,
+    state: &AppState,
+    rt: &RuntimeRow,
+    inst: &AppInstanceRow,
+) -> AppResult<Option<i64>> {
+    let memory = inst.memory_bytes * 2;
+    let its_own = state.config.console.edition == Edition::SelfHost;
+    // Files are served with less than the service has, and always with as much.
+    let in_bounds = rt.memory_bytes <= inst.memory_bytes && memory <= GROWS_TO;
+    if !(its_own && in_bounds && ran_out(inst)) || rt.memory_chosen {
+        return Ok(None);
+    }
+    match compute::fits_on_the_server(conn, rt, rt.replicas, rt.cpu_millis, memory, rt.sleep_after_s).await {
+        Ok(()) => Ok(Some(memory)),
+        Err(full) if full.status().is_client_error() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn gets_more(rt: &RuntimeRow, inst: &AppInstanceRow, memory: i64) -> String {
+    let (name, had, has) = (&rt.service_name, inst.memory_bytes >> 20, memory >> 20);
+    format!("`{name}` ran out of memory with {had} MiB. It gets {has} MiB and starts again.")
 }
 
 /// The version that needed more memory serves: the service has as much from now on.
 async fn has_grown(
     conn: &mut PgConnection,
     world: &World,
-    d: &DeploymentRow,
+    deployment: Uuid,
     rt: &RuntimeRow,
     memory: i64,
 ) -> AppResult<()> {
     repo::compute::set_memory(&mut *conn, rt.id, memory).await?;
     let ctx = AuditCtx::system();
     let event = ctx
-        .event(Some(d.workspace_id), "service.updated")
+        .event(Some(world.env.workspace_id), "service.updated")
         .resource(Resource::new("service", rt.service_id, &rt.service_name))
-        .project(d.project_id)
+        .project(world.env.project_id)
         .meta(json!({
             "environment_id": world.env.id,
             "environment_name": world.env.name,
-            "deployment_id": d.id,
+            "deployment_id": deployment,
             "change": { "memory_bytes": memory },
         }));
     repo::audit::insert(&mut *conn, &event).await?;
@@ -2020,7 +2037,7 @@ async fn switch(
             let (cpu, memory) = (compose.cpu_millis, compose.memory_bytes);
             repo::compute::set_runtime_of_file(&mut *conn, rt, s.kind, cpu, memory).await?;
         } else if let Some(memory) = grown(rt, s) {
-            has_grown(conn, world, d, rt, memory).await?;
+            has_grown(conn, world, d.id, rt, memory).await?;
         }
         if config.disks.is_some() && rt.replicas > 1 {
             repo::compute::run_once(&mut *conn, rt.id).await?;
@@ -2276,6 +2293,18 @@ async fn steady(
         if has_ended(rt, &config, &current) {
             repo::compute::set_runtime_message(&mut *conn, rt.id, Some(ENDED)).await?;
             remove.extend(current);
+            continue;
+        }
+        // It was ready before it had all that it needs, as an app is that starts its workers once it listens.
+        let is_new = |i: &&AppInstanceRow| ran_out(i) && cx.now < i.created_at + SETTLES;
+        if let Some(inst) = current.iter().copied().find(is_new).filter(|_| config.compose.is_none())
+            && let Some(memory) = twice_as_much(conn, cx.state, rt, inst).await?
+        {
+            has_grown(conn, world, deployment_id, rt, memory).await?;
+            cx.effects.said.push((world.env.id, deployment_id, gets_more(rt, inst, memory)));
+            // The next pass starts one of the new size, and the other ones make place for theirs.
+            remove.push(inst);
+            cx.again(0.0);
             continue;
         }
         let (lost, alive): (Vec<&AppInstanceRow>, Vec<&AppInstanceRow>) =

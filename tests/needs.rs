@@ -176,6 +176,15 @@ impl Shop {
         goes.extend(it_does.then_some(("web", said)));
     }
 
+    /// The containers that are there now were made so many minutes earlier.
+    async fn minutes_later(&self, minutes: i32) {
+        sqlx::query("UPDATE instances SET created_at = created_at - make_interval(mins => $1)")
+            .bind(minutes)
+            .execute(&self.server.app.owner_db)
+            .await
+            .unwrap();
+    }
+
     /// How much memory `web` has, in MiB.
     async fn has(&self) -> i64 {
         mib(&self.server.services(self.production).await[0])
@@ -483,6 +492,7 @@ async fn new_code_that_runs_out_of_memory_gets_more() {
     assert_eq!(audit.matches("service.updated").count(), 1, "{audit}");
 
     // The next version may need more again. The one that serves stays as it is meanwhile.
+    shop.minutes_later(11).await;
     let second = shop.builds(shop.owner(), shop.production, json!({}), json!({})).await;
     assert_eq!(mib(&shop.starts_next(second).await), 1024);
     shop.runs_out(true);
@@ -508,6 +518,40 @@ async fn new_code_that_runs_out_of_memory_gets_more() {
         assert_eq!((&d["status"], &d["status_detail"]), (&json!("failed"), &json!(detail)), "{d}");
         assert_eq!(shop.has().await, 512);
     }
+}
+
+/// An app may be ready before it has all that it needs: a version that has just begun to serve gets more too.
+#[tokio::test]
+async fn an_app_that_runs_out_of_memory_right_after_its_release_gets_more() {
+    let shop = Shop::start().await;
+    let first = shop.deploys(shop.production, json!({})).await;
+    let has = async || {
+        shop.server.settle().await;
+        (mib(&shop.container(&first).await), shop.has().await)
+    };
+    assert_eq!(has().await, (256, 256));
+    for more in [512, 1024] {
+        shop.runs_out(true);
+        shop.server.run().await;
+        assert_eq!(has().await, (more, more));
+    }
+    let audit = format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id);
+    let audit = shop.server.app.get(&audit, shop.owner()).await.text;
+    assert_eq!(audit.matches("service.updated").count(), 2, "{audit}");
+    shop.runs_out(false);
+    shop.server.run().await;
+    assert_eq!(has().await, (1024, 1024));
+
+    // One that has served for a while has another reason. It is started again as it is, and an alert says why.
+    shop.minutes_later(11).await;
+    shop.runs_out(true);
+    shop.server.run().await;
+    assert_eq!(has().await, (1024, 1024));
+
+    // The next version starts with as much.
+    shop.runs_out(false);
+    let second = shop.deploys(shop.production, json!({})).await;
+    assert_eq!((mib(&shop.container(&second).await), shop.has().await), (1024, 1024));
 }
 
 /// It ends where the server has no more, or at 2 GiB.
