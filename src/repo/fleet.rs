@@ -828,8 +828,8 @@ pub struct InstanceReportOutcome {
     /// A serving postgres instance changed address, or fell asleep or woke
     /// (routes change: a router wakes a `sleeping` database before trying it).
     pub routes_changed: bool,
-    /// An app instance changed state, health or address: its environment
-    /// was queued for the deployment controller and HTTP routes may change.
+    /// An app instance changed state, health or address, or ended for another reason than the last time: its
+    /// environment was queued for the deployment controller and HTTP routes may change.
     pub apps_changed: bool,
     /// A DB router began to run: the one before it ends within seconds.
     pub router_runs: bool,
@@ -870,11 +870,13 @@ pub async fn record_instance_reports(
                     RETURNING i.id, i.kind, i.workload_id, new.state, new.state_generation, i.generation, \
                               old.state AS old_state, old.state_generation AS old_generation, \
                               old.address AS old_address, new.address, i.environment_id, \
-                              old.healthy AS old_healthy, new.healthy), \
+                              old.healthy AS old_healthy, new.healthy, \
+                              new.app->>'last_exit' IS DISTINCT FROM old.app->>'last_exit' AS ended_otherwise), \
               a AS (SELECT DISTINCT environment_id FROM u \
                     WHERE environment_id IS NOT NULL \
                       AND (state <> old_state OR state_generation IS DISTINCT FROM old_generation \
-                           OR healthy IS DISTINCT FROM old_healthy OR address IS DISTINCT FROM old_address)), \
+                           OR healthy IS DISTINCT FROM old_healthy OR address IS DISTINCT FROM old_address \
+                           OR ended_otherwise)), \
               q AS (INSERT INTO compute_attention (environment_id) SELECT environment_id FROM a \
                     ON CONFLICT (environment_id) DO UPDATE SET due_at = LEAST(compute_attention.due_at, EXCLUDED.due_at)), \
               w AS (INSERT INTO database_events (database_id, kind, detail) \

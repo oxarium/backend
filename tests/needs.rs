@@ -520,6 +520,33 @@ async fn new_code_that_runs_out_of_memory_gets_more() {
     }
 }
 
+/// A container that runs out of memory before it was ever ready is `starting` before and after. The console looks at it
+/// at once all the same.
+#[tokio::test]
+async fn new_code_that_runs_out_of_memory_while_it_starts_is_seen_at_once() {
+    let shop = Shop::start().await;
+    let starts = |app: Value| {
+        let mut goes = shop.server.goes.lock().unwrap();
+        goes.clear();
+        goes.extend([("web", json!({ "state": "starting", "healthy": null, "app": app }))]);
+    };
+    let is_due = async || {
+        let due = "SELECT EXISTS (SELECT 1 FROM compute_attention WHERE due_at <= now())";
+        sqlx::query_scalar::<_, bool>(due).fetch_one(&shop.server.app.owner_db).await.unwrap()
+    };
+    starts(json!({}));
+    let first = shop.builds(shop.owner(), shop.production, json!({}), json!({})).await;
+    assert_eq!(mib(&shop.starts_next(first).await), 256);
+    shop.server.run().await;
+    shop.server.settle().await;
+    shop.server.run().await;
+    assert!(!is_due().await, "nothing is new");
+    starts(json!({ "last_exit": "oom", "exit_code": 137 }));
+    shop.server.run().await;
+    assert!(is_due().await);
+    assert_eq!(mib(&shop.starts_next(first).await), 512);
+}
+
 /// An app may be ready before it has all that it needs: a version that has just begun to serve gets more too.
 #[tokio::test]
 async fn an_app_that_runs_out_of_memory_right_after_its_release_gets_more() {
