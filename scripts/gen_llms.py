@@ -35,8 +35,11 @@ CONCEPTS = """\
   on, without an address), `cron` (on a schedule, UTC). Defined in `oxarium.toml` or through the
   API; a deployment builds and releases all services of an environment at once.
 - **Database**: managed Postgres, one per environment, reached through the DB router (no public
-  endpoint). Roles: `migration` (DDL, migrations), `app` (DML), `readonly`. Migrations run as
-  part of a release.
+  endpoint). Roles: `migration` (owns everything; migrations and the command before a release),
+  `app` (the app's own login), `readonly`. In a database made since 0.2.0 `app` may make and
+  change tables too, as most frameworks expect. They belong to `migration` as well, so row level
+  security binds `app` only with `FORCE ROW LEVEL SECURITY`, or where the project has said that its
+  server obeys it. In an older database it reads and writes rows.
 - **Repository**: the Git repository that a project may be linked to; an admin links it in the dashboard. The
   server fetches and builds it: with every push once its host tells the server of them, and with
   `oxa deploy --from-git`.
@@ -97,7 +100,8 @@ what nobody has to be asked for. Neither do it by hand nor ask the user for it:
 - **a database**, when the code works with PostgreSQL and the environment has none. The project's own names
   for the parts of its address (`DB_HOST`, `DB_PASSWORD` …) become variables like `DATABASE_URL`;
 - **its tables**: what the framework has for that (`prisma migrate deploy`, `php artisan migrate`,
-  `manage.py migrate` …) is the release command, unless `[release]` names another;
+  `manage.py migrate` …) is the release command, unless `[release]` names another. It runs once, with
+  the login of `migration` under the same names, `DATABASE_URL` too;
 - **random keys** (`SECRET_KEY`, `JWT_SECRET`, `AUTH_SECRET` …), made once. A key of somebody else, such as
   `STRIPE_SECRET_KEY`, never;
 - **its own address** under the names that the code has for it (`APP_URL`, `NEXTAUTH_URL`,
