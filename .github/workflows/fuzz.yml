@@ -19,6 +19,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
+  # One that compiles what we stand on: the newest may not, from one day to the next.
+  NIGHTLY: nightly-2026-12-28
 
 jobs:
   fuzz:
@@ -37,22 +39,22 @@ jobs:
           nohup bash -c 'while sleep 15; do free -m | awk "/Mem|Swap/ {printf \"%s %s of %s  \", \$1, \$3, \$2} END {print \"\"}"; done' > "$RUNNER_TEMP/memory.txt" 2>&1 &
       - name: Rust nightly and cargo-fuzz
         run: |
-          rustup toolchain install nightly --profile minimal
-          cargo +nightly install --locked cargo-fuzz
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo "+$NIGHTLY" install --locked cargo-fuzz
       - name: Request heads
-        run: cargo +nightly fuzz run objects_request -- -max_total_time=180
+        run: cargo "+$NIGHTLY" fuzz run objects_request -- -max_total_time=180
       - name: aws-chunked bodies
-        run: cargo +nightly fuzz run objects_chunked -- -max_total_time=180
+        run: cargo "+$NIGHTLY" fuzz run objects_chunked -- -max_total_time=180
       - name: XML bodies
-        run: cargo +nightly fuzz run objects_xml -- -max_total_time=180
+        run: cargo "+$NIGHTLY" fuzz run objects_xml -- -max_total_time=180
       - name: Answers of passkeys
-        run: cargo +nightly fuzz run passkey_answer -- -max_total_time=180
+        run: cargo "+$NIGHTLY" fuzz run passkey_answer -- -max_total_time=180
       # It begins with the corners of the format: from nothing it would hardly find a service.
       - name: Compose files
         run: |
           mkdir -p fuzz/corpus/compose_plan
           awk '/^### /{n++; next} n{print > ("fuzz/corpus/compose_plan/" n)}' crates/compose/tests/corners.yml
-          cargo +nightly fuzz run compose_plan -- -max_total_time=180 -timeout=10
+          cargo "+$NIGHTLY" fuzz run compose_plan -- -max_total_time=180 -timeout=10
       - name: How much memory it took
         if: always()
         run: sort -k5 -n "$RUNNER_TEMP/memory.txt" | tail -n 3; wc -l < "$RUNNER_TEMP/memory.txt"; tail -n 60 "$RUNNER_TEMP/memory.txt"
