@@ -5399,6 +5399,11 @@ async fn database_metrics_from_agent_and_router_reports() {
 
     // Two agent samples in this minute: CPU is their mean, memory the max.
     let inst = uuid_at(&c.admin_db(id).await, "/instance_id");
+    let left = 60 - u64::from(time::OffsetDateTime::now_utc().second());
+    if left < 10 {
+        // They would fall into two minutes.
+        tokio::time::sleep(Duration::from_secs(left)).await;
+    }
     for (cpu, memory) in [(100, 50_000_000), (300, 70_000_000)] {
         *c.pg_block.lock().unwrap() = json!({ "size_bytes": 9_000_000, "connections": 2, "cpu_millis": cpu,
                                               "memory_bytes": memory, "backups": [] });
