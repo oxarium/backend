@@ -122,6 +122,8 @@ struct Fault {
     state: &'static str,
     healthy: Option<bool>,
     message: &'static str,
+    /// It has a start time, as every container that runs.
+    runs: bool,
 }
 
 impl Cluster {
@@ -226,14 +228,14 @@ impl Cluster {
                 let id = inst["id"].as_str().unwrap();
                 let stopped = inst["desired_state"] == "stopped";
                 let cron = inst["spec"]["service"]["kind"] == "cron";
-                let (state, healthy, message) = match faults.get(id) {
-                    Some(fault) => (fault.state, fault.healthy, Some(fault.message)),
-                    None if stopped || cron => ("stopped", None, None),
-                    None => ("running", Some(true), None),
+                let (state, healthy, message, runs) = match faults.get(id) {
+                    Some(fault) => (fault.state, fault.healthy, Some(fault.message), fault.runs),
+                    None if stopped || cron => ("stopped", None, None, false),
+                    None => ("running", Some(true), None, true),
                 };
                 json!({
                     "id": id, "generation": inst["generation"], "state": state, "restarts": 0,
-                    "healthy": healthy, "message": message, "started_at": "2026-01-01T00:00:00Z",
+                    "healthy": healthy, "message": message, "started_at": runs.then_some("2026-01-01T00:00:00Z"),
                     "address": address_of(id),
                     "app": { "connections": 0, "memory_bytes": 64 << 20, "cpu_millis": 5 },
                 })
@@ -243,8 +245,17 @@ impl Cluster {
         desired
     }
 
+    /// (A container has a health only while it runs.)
     fn fault(&self, id: &Value, state: &'static str, healthy: Option<bool>, message: &'static str) {
-        self.faults.lock().unwrap().insert(id.as_str().unwrap().to_owned(), Fault { state, healthy, message });
+        let runs = state == "running" || healthy.is_some();
+        self.faults.lock().unwrap().insert(id.as_str().unwrap().to_owned(), Fault { state, healthy, message, runs });
+    }
+
+    /// It has failed five times in ten minutes, and is `failed` until it has run for a minute, also while it runs.
+    fn loops(&self, id: &Value, runs: bool, healthy: Option<bool>) {
+        let message = "crash_loop: exited with code 1 (5 failures in 10 minutes, threshold 5); restarting in 1s";
+        let fault = Fault { state: "failed", healthy, message, runs };
+        self.faults.lock().unwrap().insert(id.as_str().unwrap().to_owned(), fault);
     }
 
     fn fail_instance(&self, id: &Value, message: &'static str) {
@@ -1169,6 +1180,33 @@ async fn recreate_when_the_new_set_does_not_fit() {
     let d = roomy.released(prod, json!({ "web": image("web", 2) }), Some(asks)).await;
     assert_eq!(d["builds"][0]["strategy"], "recreate");
     assert_eq!(instances(&roomy.desired(&roomy.node).await).len(), 1);
+}
+
+/// An app that has ended five times in ten minutes is `failed` until it has run for a minute. Visitors come to it as
+/// soon as it runs again, whether it has a health check or not.
+#[tokio::test]
+async fn an_app_that_ends_again_and_again_is_served_while_it_runs() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    let web = of_service(&c.desired(&c.node).await, "web")[0]["id"].clone();
+    for (runs, healthy, is_served) in [
+        (false, None, false),
+        (true, None, true),
+        (false, None, false),
+        (true, Some(true), true),
+        // Its health check fails.
+        (true, Some(false), false),
+    ] {
+        c.loops(&web, runs, healthy);
+        c.run(&c.node).await;
+        let upstreams = Routes::upstreams(c.router.snapshot().await.service_for(&host).unwrap());
+        let its = (web.as_str().unwrap().to_owned(), "running".to_owned());
+        assert_eq!(upstreams, if is_served { vec![its] } else { vec![] }, "runs: {runs}, healthy: {healthy:?}");
+        assert_eq!(c.runtime(prod, "web").await["status"], "failed", "and people see that something is wrong");
+    }
 }
 
 /// A self-hosted server has no plan limits, only its own room: what does not fit is `422

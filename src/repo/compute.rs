@@ -2153,7 +2153,9 @@ pub struct RouteRow {
 
 /// Routed runtimes (web and api) ordered by runtime, each with its
 /// addressable instances. The only server counts as `suspect` at most
-/// ([`super::workloads::load_sched_nodes`]).
+/// ([`super::workloads::load_sched_nodes`]). An instance in a crash loop is
+/// `failed` until it has run for a minute; it has a start time while it runs,
+/// and is `running` here then: its visitors need not wait for that minute.
 pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sqlx::Error>> {
     sqlx::query_as(
         "SELECT r.id AS runtime_id, r.environment_id, r.project_id, COALESCE(a.enabled, false) AS analytics, \
@@ -2163,7 +2165,8 @@ pub fn route_rows(conn: &mut PgConnection) -> BoxStream<'_, Result<RouteRow, sql
                             AND w.status IN ('suspended', 'pending_deletion'))) \
                   AS suspended, \
                 (r.config->>'port')::int AS port, r.deployment_id, r.label, i.id AS instance_id, i.node_id, \
-                i.address, i.state, \
+                i.address, \
+                CASE WHEN i.state = 'failed' AND i.started_at IS NOT NULL THEN 'running' ELSE i.state END AS state, \
                 i.state_generation >= i.run_generation AS state_current, i.healthy, i.desired_state, \
                 i.draining_since IS NOT NULL AS draining, i.deployment_id AS instance_deployment_id, \
                 n.overlay_address, \

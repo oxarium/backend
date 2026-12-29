@@ -285,6 +285,10 @@ impl Server {
             if let Some(other) = goes.get(name_of(i).as_str()).or_else(|| goes.get(own)).and_then(Value::as_object) {
                 other.iter().for_each(|(key, value)| said[key] = value.clone());
             }
+            // Only a container that runs has a start time, and one that is not `running` runs when it has a health.
+            if said["state"] != "running" && said["healthy"].is_null() {
+                said["started_at"] = Value::Null;
+            }
             said
         };
         let reports: Vec<Value> = r.body["instances"].as_array().unwrap().iter().map(report).collect();
