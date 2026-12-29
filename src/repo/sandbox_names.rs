@@ -116,23 +116,27 @@ async fn clear_challenges(db: impl PgExecutor<'_>, names: &[String]) -> Result<b
         .map(|r| r.rows_affected() > 0)
 }
 
-/// The CA has refused them. It is asked again when so much time has passed as since they were ordered, within the
-/// bounds. Whether the routers have to hear of it.
+/// The CA has refused them. After the first time it is asked once more in `once_more_s`, if that is given; otherwise
+/// when so much time has passed as since they were ordered, within the bounds. Whether the routers have to hear of it.
 pub async fn refused(
     conn: &mut PgConnection,
     order: &Ordered,
     words: &str,
+    once_more_s: Option<f64>,
     at_least_s: f64,
     at_most_s: f64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query(
         "UPDATE sandbox_names SET refused = $2, next_step_at = now() \
-           + least(greatest(now() - created_at, make_interval(secs => $3)), make_interval(secs => $4)) WHERE id = $1",
+           + coalesce(CASE WHEN refused IS NULL THEN make_interval(secs => $5) END, \
+                      least(greatest(now() - created_at, make_interval(secs => $3)), make_interval(secs => $4))) \
+         WHERE id = $1",
     )
     .bind(order.id)
     .bind(words)
     .bind(at_least_s)
     .bind(at_most_s)
+    .bind(once_more_s)
     .execute(&mut *conn)
     .await?;
     clear_challenges(conn, &order.names).await

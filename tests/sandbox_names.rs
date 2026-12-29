@@ -8,7 +8,7 @@ mod common;
 #[path = "common/sandboxes.rs"]
 mod sandboxes;
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,8 @@ const REFUSAL: &str = "DNS problem: NXDOMAIN looking up A for sbx-0.apps.example
 #[derive(Default)]
 struct Ca {
     gives: AtomicBool,
-    refuses: AtomicBool,
+    /// So many times.
+    refuses: AtomicU32,
     /// The names of each time that it was asked.
     asked: Mutex<Vec<Vec<String>>>,
 }
@@ -51,7 +52,7 @@ impl Issuer for Ca {
     fn issue_for_all<'a>(&'a self, _: &'a AppState, names: &'a [String]) -> BoxFut<'a, Issued> {
         Box::pin(async move {
             self.asked.lock().unwrap().push(names.to_vec());
-            if self.refuses.load(SeqCst) {
+            if self.refuses.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok() {
                 return Issued::Failed("acme_failed", REFUSAL.to_owned());
             }
             if !self.gives.load(SeqCst) {
@@ -283,19 +284,32 @@ async fn until_challenged(s: &Site, at_least: usize) {
 #[tokio::test]
 async fn whoever_asks_reads_why_the_ca_has_refused() {
     let (s, ca, id) = willing().await;
-    ca.refuses.store(true, SeqCst);
-    for _ in 0..2 {
+    ca.refuses.store(2, SeqCst);
+    // The first call waits for the second answer of the CA, too.
+    for takes in [5..10, 0..3] {
         let begun = Instant::now();
         let r = opens(&s, &id, 80).await;
         let (says, again) = none(&r);
         assert!(says.ends_with(REFUSAL) && (880..=900).contains(&again), "in {again} s: {says}");
-        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
-        assert_eq!(ca.asked().len(), 1, "it is not asked again before");
+        assert!(takes.contains(&begun.elapsed().as_secs()), "{:?}", begun.elapsed());
+        assert_eq!(ca.asked().len(), 2, "it is not asked again before");
     }
     // A quarter of an hour later it is, for the same names.
-    ca.refuses.store(false, SeqCst);
     sql(&s, "UPDATE sandbox_names SET next_step_at = now()").await;
     name(&s, &id, 80).await;
+    let asked = ca.asked();
+    assert!(asked.len() == 3 && asked.iter().all(|names| *names == asked[0]), "{}", asked.len());
+}
+
+/// It looks at fifty names at once, from several places: one answer that it did not get in time costs some seconds, not
+/// a quarter of an hour.
+#[tokio::test]
+async fn one_refusal_costs_some_seconds() {
+    let (s, ca, id) = willing().await;
+    ca.refuses.store(1, SeqCst);
+    let begun = Instant::now();
+    name(&s, &id, 80).await;
+    assert!((5..10).contains(&begun.elapsed().as_secs()), "{:?}", begun.elapsed());
     let asked = ca.asked();
     assert!(asked.len() == 2 && asked[0] == asked[1], "{}", asked.len());
 }

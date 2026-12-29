@@ -27,6 +27,9 @@ const PACE: Duration = Duration::from_secs(1);
 const SLOWLY: Duration = Duration::from_secs(5);
 /// So long one task goes on with an order. The minute job begins the next.
 const GO_ON_FOR: Duration = Duration::from_secs(50);
+/// So long after it has refused for the first time the CA is asked once more, for the same names. It looks at all of
+/// them at the same time and from several places, and one answer that it did not get in time makes it refuse them all.
+const ONCE_MORE_S: f64 = 5.0;
 
 /// The apps' domain, where each name below it needs a certificate from a CA.
 fn domain(state: &AppState) -> Option<&str> {
@@ -96,7 +99,8 @@ pub async fn wait(state: &AppState) -> AppResult<()> {
             );
             return Err(none(detail).after(again));
         }
-        if let Some(words) = now.refused {
+        // For a CA that is asked again in a few seconds it is worth waiting.
+        if let Some(words) = now.refused.filter(|_| again as f64 > ONCE_MORE_S) {
             let detail = format!(
                 "Each port of a sandbox has a name of its own, and the CA has refused the certificate for the next \
                  names: {words}"
@@ -160,7 +164,7 @@ async fn steps(state: &AppState) -> AppResult<()> {
 
 /// Writes what has come of a step; whether the routers have to hear of it.
 async fn record(state: &AppState, order: &Ordered, issued: Issued) -> AppResult<bool> {
-    let (reason, words, at_most_s) = match issued {
+    let (reason, words, once_more_s, at_most_s) = match issued {
         Issued::Later => return Ok(false),
         Issued::Pending(challenges) => {
             let hostnames: Vec<&str> = challenges.iter().map(|c| c.hostname.as_str()).collect();
@@ -179,12 +183,13 @@ async fn record(state: &AppState, order: &Ordered, issued: Issued) -> AppResult<
             tracing::info!(names = order.names.len(), %not_after, "certificate for names of sandboxes issued");
             return Ok(true);
         }
-        Issued::Failed(reason, words) => (reason, words, RETRY_FAILED_AT_MOST_S),
-        Issued::Limited(words) => ("rate_limited", words, RETRY_SOON_AT_MOST_S),
+        Issued::Failed(reason, words) => (reason, words, Some(ONCE_MORE_S), RETRY_FAILED_AT_MOST_S),
+        Issued::Limited(words) => ("rate_limited", words, None, RETRY_SOON_AT_MOST_S),
     };
     tracing::warn!(reason, detail = words, "the CA has refused the certificate for names of sandboxes");
     let mut tx = state.db.begin().await?;
-    let changed = repo::sandbox_names::refused(&mut tx, order, &words, RETRY_FAILED_AT_LEAST_S, at_most_s).await?;
+    let at_least_s = RETRY_FAILED_AT_LEAST_S;
+    let changed = repo::sandbox_names::refused(&mut tx, order, &words, once_more_s, at_least_s, at_most_s).await?;
     tx.commit().await?;
     Ok(changed)
 }
