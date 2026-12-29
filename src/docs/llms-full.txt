@@ -27,6 +27,9 @@ The platform documentation for agents in one file: concepts, how an app runs, ap
   own. Its address and its password are variables of the environment.
 - **Disk**: a folder of a service that is there again after a deployment. Those of production are backed up
   each night.
+- **Sandbox**: a container for code that nobody has read yet, such as a script that you have just written. It has no
+  variables, keys or services of the project, the internet only when it is asked for, and it is gone when its time is
+  over. A server that runs in it can have an address to open. `sandbox_run`, or `oxa sandbox run`; the scope `sandboxes:run` is enough, and nobody has to approve it.
 - **Workspace DB**: the workspace's own database for end users (`auth.*`), balances (`ledger.*`)
   and payments (`billing.*`). Projects read it through views (`auth.users_view`,
   `ledger.balances_view`, …), never the tables.
@@ -334,6 +337,11 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `oxa cron runs`: Past runs of a cron service, newest first
 - `oxa cron run`: Run a cron service now
 - `oxa exec`: Run a command in a service, or open a terminal in it
+- `oxa sandbox`: Sandboxes: run code that nobody has read yet, in a container that is thrown away
+- `oxa sandbox run`: Run a command in a sandbox made for it, or in one that is there
+- `oxa sandbox list`: Sandboxes of the environment: those that live, and those of the last seven days
+- `oxa sandbox logs`: What a command that runs on (--port) has printed so far, and whether it still runs
+- `oxa sandbox end`: End sandboxes now, with everything in them
 - `oxa logs`: Runtime logs of an environment
 - `oxa domains`: Custom domains of an environment
 - `oxa domains list`: Hostnames of the environment and their state
@@ -432,6 +440,9 @@ Secrets are never arguments: they come from the environment, a hidden prompt or 
 - `project_create`: Create a project. A production environment is created with it.
 - `project_list`: List projects in the workspace.
 - `repository_get`: The Git repository a project is linked to: address, branch, deploy key, the last push that arrived.
+- `sandbox_end`: End a sandbox now, with everything in it.
+- `sandbox_file`: Read or write a file in a sandbox that sandbox_run has kept, or list a folder.
+- `sandbox_run`: Runs code in a machine of its own that is thrown away. Use it to try something before you deploy it.
 - `services_exec`: Run one command in a running service and get what it prints. On production it waits for approval.
 - `services_list`: List what an environment runs: services with status, URL, replicas, resources, instances.
 - `services_update`: Change replicas, CPU, memory, sleep or public access of a service in an environment.
@@ -784,6 +795,23 @@ Bearer token in `Authorization`. JSON bodies; lists page with `cursor` and `limi
 - `GET /v1/registry/token`: Docker registry token service (used by docker, BuildKit and containerd, not by people)
 - `POST /v1/registry/token`: Always 404, so that clients which try the OAuth2 form first fall back to GET
 
+### sandboxes
+
+- `GET /v1/environments/{environment_id}/sandboxes`: The sandboxes that live and those of the last 7 days, the newest first
+- `POST /v1/environments/{environment_id}/sandboxes`: Make a sandbox
+- `POST /v1/environments/{environment_id}/sandboxes/run`: Files in, one command, files out; in a sandbox made for it, or in one that is there
+- `DELETE /v1/sandboxes/{sandbox_id}`: End it at once, with everything in it
+- `GET /v1/sandboxes/{sandbox_id}`: One sandbox, until 7 days after its end
+- `POST /v1/sandboxes/{sandbox_id}/commands`: Run a command in it
+- `DELETE /v1/sandboxes/{sandbox_id}/commands/{command_id}`: End a command, SIGTERM first and SIGKILL 5 s later
+- `GET /v1/sandboxes/{sandbox_id}/commands/{command_id}`: A command and what came out of it, until an hour after its end; of a detached one what it has printed so far
+- `POST /v1/sandboxes/{sandbox_id}/extend`: Let it live for so long from now on, 24 hours after its start at most
+- `DELETE /v1/sandboxes/{sandbox_id}/files`: Delete a file, or a folder with all that is in it
+- `GET /v1/sandboxes/{sandbox_id}/files`: A file's bytes, 100 MB at most, or what is in a folder
+- `PUT /v1/sandboxes/{sandbox_id}/files`: Write one file, 100 MB at most; folders on the way are made
+- `POST /v1/sandboxes/{sandbox_id}/ports`: An address for one of its ports; the same port gives the same answer again
+- `GET /v1/sandboxes/{sandbox_id}/terminal`: WebSocket to a process in it (subprotocol oxarium-exec.v1, exec.md)
+
 ### services
 
 - `GET /v1/compute/sizes`: The compute size catalog (compute.md "Compute sizes"), with availability on a workspace's plan
@@ -928,6 +956,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### forbidden
 
 - 403: project credits a ledger with `credit_by: admins` (billing)
+- 403: the project's switch does not allow it: `off`, or the app's key while it says `people` (sandboxes)
 
 ### not_found
 
@@ -1007,7 +1036,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 ### project_suspended
 
-- See the operation's own description in the API reference.
+- 409: the project is suspended (sandboxes)
 
 ### node_not_drained
 
@@ -1049,7 +1078,23 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 ### too_many_commands
 
-- See the operation's own description in the API reference.
+- 409: nine commands at once (sandboxes)
+
+### no_room
+
+- 409: no room now / never (sandboxes)
+
+### no_address
+
+- 409: no name left for an address (sandboxes)
+
+### sandbox_ended
+
+- 409: a command, a file, an address, more time for one that has ended (sandboxes)
+
+### sandbox_starting
+
+- 409: a file, or more time, for one that is not there yet (sandboxes)
 
 ### agent_outdated
 
@@ -1205,7 +1250,9 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 ### not_supported
 
 - 501: domains without a certificate issuer, logs without object storage, deploy settings or registry credentials without compute (compute)
+- 501: a sandbox where the server has none (compute)
 - 501: Explorer, SQL, funnels, retention, paths, attribution, users, a filtered or `exact` overview (insights)
+- 501: apps run without gVisor, an agent before 0.10.0, no server, too little memory, a kernel that cannot count connections, switched off for the server (sandboxes)
 
 ### auth_not_ready
 
@@ -1273,7 +1320,7 @@ Each code below is the target of `doc_url` (`/llms-full.txt#<code>`).
 
 ### rate_limited
 
-- See the operation's own description in the API reference.
+- 429: the image's registry takes no more requests from this server (sandboxes)
 
 ### overloaded
 
