@@ -37,6 +37,8 @@ pub struct Effects {
     pub commands: Vec<Uuid>,
     /// A build has left its node, and another one may begin there ([`crate::compute::builds::kick`]).
     pub room_for_builds: bool,
+    /// What the platform has to say in the log of a deployment: its environment, the deployment, the line.
+    pub said: Vec<(Uuid, Uuid, String)>,
 }
 
 impl Effects {
@@ -66,6 +68,11 @@ impl Effects {
         if !self.restart.is_empty() {
             crate::service::deployments::restart_after_rotation(state, &self.restart).await;
         }
+        for (environment, deployment, line) in self.said {
+            if let Err(error) = crate::compute::logs::write(state, environment, deployment, "release", &[line]).await {
+                tracing::warn!(%deployment, %error, "a line is missing in the log of a deployment");
+            }
+        }
     }
 
     pub fn merge(&mut self, other: Effects) {
@@ -79,6 +86,7 @@ impl Effects {
         self.restart.extend(other.restart);
         self.commands.extend(other.commands);
         self.room_for_builds |= other.room_for_builds;
+        self.said.extend(other.said);
     }
 
     /// Commits `tx`, then applies the effects, in a detached task: dropping

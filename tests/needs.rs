@@ -148,6 +148,39 @@ impl Shop {
         panic!("no command before the release");
     }
 
+    /// The container that a deployment on its way starts to serve, as the server is told.
+    async fn starts_next(&self, deployment: Uuid) -> Value {
+        for _ in 0..12 {
+            self.server.settle().await;
+            let r = self.server.node.desired(0, 0).await;
+            r.assert(200, "");
+            let its = |i: &&Value| {
+                i["spec"]["service"]["deployment_id"] == json!(deployment) && i["spec"]["restart"] != "never"
+            };
+            if let Some(its) = r.body["instances"].as_array().unwrap().iter().find(its) {
+                return its["spec"].clone();
+            }
+            self.server.run().await;
+        }
+        panic!("nothing starts for {deployment}");
+    }
+
+    /// Whether the containers of `web` run out of memory from now on.
+    fn runs_out(&self, it_does: bool) {
+        let said = json!({
+            "state": "failed", "healthy": null, "message": "out of memory (exit code 137)",
+            "app": { "last_exit": "oom", "exit_code": 137 },
+        });
+        let mut goes = self.server.goes.lock().unwrap();
+        goes.clear();
+        goes.extend(it_does.then_some(("web", said)));
+    }
+
+    /// How much memory `web` has, in MiB.
+    async fn has(&self) -> i64 {
+        mib(&self.server.services(self.production).await[0])
+    }
+
     /// How the login `name` of the project's database is to be, as the server is told.
     async fn login(&self, name: &str) -> Value {
         let r = self.server.node.desired(0, 0).await;
@@ -253,6 +286,10 @@ impl Shop {
         };
         self.server.services(environment).await.iter().map(of).collect::<Map<_, _>>().into()
     }
+}
+
+fn mib(of: &Value) -> i64 {
+    of["resources"]["memory_bytes"].as_i64().unwrap() >> 20
 }
 
 fn digest_of(version: u8) -> String {
@@ -419,6 +456,59 @@ async fn code_may_change_the_tables_of_its_database() {
     assert_eq!(shop.login("app").await.get("as_owner"), None);
     shop.deploys(shop.production, laravel()).await;
     assert_eq!(shop.login("app").await["as_owner"], true);
+}
+
+/// Nobody knows what new code needs: until a version of it serves, it gets twice the memory that it has run out of.
+#[tokio::test]
+async fn new_code_that_runs_out_of_memory_gets_more() {
+    let shop = Shop::start().await;
+    let (first, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    shop.ends(&build, built(laravel())).await;
+    assert_eq!(mib(&shop.runs_once().await), 256);
+    // The command before its release,
+    shop.runs_out(true);
+    shop.server.run().await;
+    assert_eq!(mib(&shop.runs_once().await), 512);
+    shop.runs_out(false);
+    assert_eq!(mib(&shop.starts_next(first).await), 512);
+    // and the version itself.
+    shop.runs_out(true);
+    shop.server.run().await;
+    assert_eq!(mib(&shop.starts_next(first).await), 1024);
+    shop.runs_out(false);
+    let first = shop.ready(first).await;
+    assert_eq!((mib(&shop.container(&first).await), shop.has().await), (1024, 1024));
+    let audit = format!("/v1/workspaces/{}/audit", shop.server.owner.workspace_id);
+    let audit = shop.server.app.get(&audit, shop.owner()).await.text;
+    assert_eq!(audit.matches("service.updated").count(), 2, "{audit}");
+
+    // What has served has the size that its owner wants.
+    shop.runs_out(true);
+    for (needs, detail) in [
+        (laravel(), "the release command ran out of memory: it has 1024 MiB, as much as the service"),
+        (json!({}), "service `web`: out of memory (exit code 137)"),
+    ] {
+        let next = shop.builds(shop.owner(), shop.production, json!({}), needs).await;
+        let d = shop.server.finish(next).await;
+        assert_eq!((&d["status"], &d["status_detail"]), (&json!("failed"), &json!(detail)), "{d}");
+        assert_eq!(shop.has().await, 1024);
+    }
+}
+
+/// It ends where the server has no more, or at 2 GiB.
+#[tokio::test]
+async fn memory_grows_no_further_than_there_is_room() {
+    for (server, most) in [(3_i64 << 30, 2048), (900 << 20, 512)] {
+        let shop = Shop::start().await;
+        *shop.server.node.has.lock().unwrap() =
+            json!({ "cpu_millis": 2000, "memory_bytes": server, "disk_bytes": 40_i64 << 30 });
+        shop.server.run().await;
+        shop.runs_out(true);
+        let id = shop.builds(shop.owner(), shop.production, json!({}), json!({})).await;
+        let d = shop.server.finish(id).await;
+        assert_eq!((&d["status"], &d["status_message"]), (&json!("failed"), &json!("unhealthy")), "{d}");
+        assert_eq!(shop.has().await, most);
+    }
 }
 
 /// Code that asks for its own address gets it under the names that it has for it, while it is built and when it runs.

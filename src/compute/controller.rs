@@ -28,7 +28,7 @@ use crate::compute::config::{ServiceConfig, of_a_compose_file};
 use crate::compute::release::{self, Drain, Observed, Phase, Report, ServiceState, Step, Strategy};
 use crate::compute::spec::{self, Routers, SpecInput};
 use crate::compute::{ROUTER_WORKLOAD, hostnames, jobs, needs};
-use crate::config::Config;
+use crate::config::{Config, Edition};
 use crate::db::user_migrations::MigrationPlan;
 use crate::domain::{ApprovalAction, DeploymentStatus, EnvironmentKind, NodeHealth, NodeStatus, Pool, ServiceKind};
 use crate::effects::Effects;
@@ -42,7 +42,7 @@ use crate::repo;
 use crate::repo::app_backups::DiskRow;
 use crate::repo::audit::Resource;
 use crate::repo::compute::{AppInstanceRow, DeploymentRow, DeploymentServiceRow, EnvRow, RuntimeRow};
-use crate::service::{AuditCtx, deployments, disk_restores};
+use crate::service::{AuditCtx, compute, deployments, disk_restores};
 use crate::state::AppState;
 
 /// Environments per round, rounds per pass.
@@ -67,6 +67,8 @@ const PULL_WAIT: time::Duration = time::Duration::hours(1);
 const PULL_RECHECK_S: f64 = 30.0;
 /// An update whose backup is made is looked at again this often. Whoever ends the backup queues it as well.
 const BACKUP_RECHECK_S: f64 = 60.0;
+/// How far the memory of a service grows by itself ([`grows`]).
+const GROWS_TO: i64 = 2 << 30;
 /// How long the first deployment of a preview waits until what was added to the preview runs.
 const ADDON_WAIT: time::Duration = time::Duration::minutes(5);
 
@@ -1027,6 +1029,12 @@ async fn release_command(
                 .unwrap_or(time::Duration::minutes(15));
             let deadline = repo::migrations::release_started_at(&mut *conn, d.id).await?.unwrap_or(cx.now) + limit;
             let inst = world.one_offs.iter().find(|i| i.deployment_id == d.id);
+            if let Some(inst) = inst
+                && grows(conn, cx, cap, world, d, inst).await?
+            {
+                repo::migrations::set_release_command(&mut *conn, d.id, &with_state("pending"), false).await?;
+                return Ok(Some(true));
+            }
             let verdict: Result<(), String> = match inst {
                 None => Err("the release command's instance is gone".to_owned()),
                 Some(i) if cap.is_down(i.node_id) => Err("the node running the release command went down".to_owned()),
@@ -1034,6 +1042,10 @@ async fn release_command(
                     let code = i.app.as_ref().and_then(|a| a.get("exit_code")).and_then(Value::as_i64);
                     match (i.state.as_str(), code) {
                         ("stopped", Some(0)) => Ok(()),
+                        _ if ran_out(i) => Err(format!(
+                            "the release command ran out of memory: it has {} MiB, as much as the service",
+                            i.memory_bytes >> 20
+                        )),
                         (_, Some(code)) => Err(format!("the release command exited with code {code}")),
                         (_, None) => Err(match i.message.as_deref() {
                             Some(message) => format!("the release command failed: {message}"),
@@ -1523,6 +1535,16 @@ async fn release_step(
         cx.again(PULL_RECHECK_S);
     }
 
+    for s in services.iter().filter(|s| Phase::parse(&s.phase) == Phase::Starting) {
+        let its = |i: &&AppInstanceRow| i.deployment_id == d.id && i.service_id == s.service_id && ran_out(i);
+        if let Some(inst) = world.instances.iter().find(its)
+            && grows(conn, cx, cap, world, d, inst).await?
+        {
+            repo::compute::set_service_phase(&mut *conn, d.id, s.service_id, Phase::Pending.as_str(), None).await?;
+            return Ok(true);
+        }
+    }
+
     match release::next(&states, cx.now) {
         Step::Start(ids) => {
             let of = services.iter().zip(&configs);
@@ -1595,6 +1617,54 @@ async fn release_step(
         }
         Step::Fail { message, detail } => fail(conn, cx, cap, world, d, message, &detail).await,
     }
+}
+
+/// The last container of an instance has ended for want of memory.
+fn ran_out(i: &AppInstanceRow) -> bool {
+    i.current() && i.app.as_ref().and_then(|app| app.get("last_exit")).and_then(Value::as_str) == Some("oom")
+}
+
+/// A container of a service that has never served here ran out of memory, or the command before its release did: nobody
+/// knows yet how much it needs. On a server of one's own the service gets twice as much, as far as there is room, and
+/// `inst` goes, for one of the new size. `false`: it stays as it is. Once a version serves, its owner alone sets the size,
+/// as the file of an app does for its services.
+async fn grows(
+    conn: &mut PgConnection,
+    cx: &mut Cx<'_>,
+    cap: &mut Capacity,
+    world: &World,
+    d: &DeploymentRow,
+    inst: &AppInstanceRow,
+) -> AppResult<bool> {
+    let its_own = cx.state.config.console.edition == Edition::SelfHost && d.app_source_id.is_none();
+    let new = world.runtime(inst.service_id).filter(|rt| its_own && rt.deployment_id.is_none() && ran_out(inst));
+    let Some(rt) = new.filter(|rt| rt.memory_bytes <= GROWS_TO / 2) else { return Ok(false) };
+    let (had, memory) = (rt.memory_bytes, rt.memory_bytes * 2);
+    match compute::fits_on_the_server(conn, rt, rt.replicas, rt.cpu_millis, memory, rt.sleep_after_s).await {
+        Ok(()) => {}
+        Err(full) if full.status().is_client_error() => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let its = |i: &&AppInstanceRow| i.deployment_id == d.id && i.service_id == rt.service_id;
+    let its: Vec<&AppInstanceRow> = world.instances.iter().chain(&world.one_offs).filter(its).collect();
+    remove_instances(conn, cx, cap, &its).await?;
+    repo::compute::set_memory(&mut *conn, rt.id, memory).await?;
+    let ctx = AuditCtx::system();
+    let event = ctx
+        .event(Some(d.workspace_id), "service.updated")
+        .resource(Resource::new("service", rt.service_id, &rt.service_name))
+        .project(d.project_id)
+        .meta(json!({
+            "environment_id": world.env.id,
+            "environment_name": world.env.name,
+            "deployment_id": d.id,
+            "change": { "memory_bytes": memory },
+        }));
+    repo::audit::insert(&mut *conn, &event).await?;
+    let (name, had, has) = (&rt.service_name, had >> 20, memory >> 20);
+    let line = format!("`{name}` ran out of memory with {had} MiB. It gets {has} MiB and starts again.");
+    cx.effects.said.push((world.env.id, d.id, line));
+    Ok(true)
 }
 
 /// What was added to a preview was made with it, and the first code that is deployed there expects to find it

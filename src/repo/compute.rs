@@ -480,6 +480,15 @@ pub struct RuntimeSettings<'a> {
     pub sandbox: Option<&'a str>,
 }
 
+pub async fn set_memory(db: impl PgExecutor<'_>, id: Uuid, bytes: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE service_runtimes SET memory_bytes = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(bytes)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// One container at a time, whatever was set before: two would write to one disk.
 pub async fn run_once(db: impl PgExecutor<'_>, id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE service_runtimes SET replicas = 1, updated_at = now() WHERE id = $1 AND replicas > 1")

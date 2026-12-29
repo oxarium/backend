@@ -813,7 +813,7 @@ fn check_tier(limits: crate::limits::AppLimits, change: &RuntimeChange) -> AppRe
 /// Instances count as fleet-protocol.md "Fit on a `system` node" says (a quarter while they may
 /// sleep, half otherwise), and each has to fit by itself with its whole memory. An app that should
 /// stop sleeping and has no room to count half is told on `sleep_after_s`, with 86400.
-async fn fits_on_the_server(
+pub(crate) async fn fits_on_the_server(
     conn: &mut sqlx::PgConnection,
     rt: &repo::compute::RuntimeRow,
     replicas: i32,
