@@ -97,24 +97,28 @@ pub async fn wait(db: impl PgExecutor<'_>, hostname: &str, seconds: f64) -> Resu
     .map(|_| ())
 }
 
-/// The next try comes after the name's age, within the bounds: the time between tries doubles.
+/// The next try comes after `once_more_s` when this is the first failure since the last certificate, otherwise after the
+/// name's age, within the bounds: the time between tries doubles.
 pub async fn failed(
     db: impl PgExecutor<'_>,
     hostname: &str,
     reason: &str,
+    once_more_s: Option<f64>,
     at_least_s: f64,
     at_most_s: f64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE platform_hosts SET status = CASE WHEN certificate_id IS NULL THEN 'failed' ELSE status END, \
            status_message = $2, updated_at = now(), next_check_at = now() \
-             + least(greatest(now() - created_at, make_interval(secs => $3)), make_interval(secs => $4)) \
+             + coalesce(CASE WHEN status_message IS NULL THEN make_interval(secs => $5) END, \
+                        least(greatest(now() - created_at, make_interval(secs => $3)), make_interval(secs => $4))) \
          WHERE hostname = $1",
     )
     .bind(hostname)
     .bind(reason)
     .bind(at_least_s)
     .bind(at_most_s)
+    .bind(once_more_s)
     .execute(db)
     .await
     .map(|_| ())

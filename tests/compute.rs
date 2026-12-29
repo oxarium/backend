@@ -6008,16 +6008,23 @@ async fn one_sweep_takes_a_certificate_through_its_steps() {
     assert_eq!(issuer.asked.lock().unwrap().get(&host).copied(), Some(4), "one sweep renews");
 }
 
-/// A name that the CA could not reach is asked for again after a quarter of an hour, then after as
-/// long as it has been known, once a day at last: a DNS record set after the install is enough.
+/// A name that the CA could not reach is asked for once more after half a minute, then after a quarter
+/// of an hour, then after as long as it has been known, once a day at last: a DNS record set after the
+/// install is enough. Where the CA takes no more orders there is no second one after half a minute.
 #[tokio::test]
 async fn a_failed_platform_host_is_asked_for_again_soon_then_rarely() {
     use oxarium_backend::compute::domains::{BoxFut, Issued, Issuer};
     use oxarium_backend::state::AppState;
-    struct Unreachable;
+    struct Unreachable(Arc<std::sync::atomic::AtomicBool>);
     impl Issuer for Unreachable {
         fn issue<'a>(&'a self, _: &'a AppState, _: &'a str) -> BoxFut<'a, Issued> {
-            Box::pin(async { Issued::Failed("acme_failed", "DNS problem: NXDOMAIN".into()) })
+            let limited = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                if limited {
+                    return Issued::Limited("too many certificates".into());
+                }
+                Issued::Failed("acme_failed", "DNS problem: NXDOMAIN".into())
+            })
         }
         fn revoke<'a>(&'a self, _: &'a AppState, _: &'a str) -> BoxFut<'a, ()> {
             Box::pin(async {})
@@ -6029,38 +6036,45 @@ async fn a_failed_platform_host_is_asked_for_again_soon_then_rarely() {
     })
     .await;
     let app = &c.app;
-    app.state.compute.domains.set_issuer(Arc::new(Unreachable));
+    let limited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.state.compute.domains.set_issuer(Arc::new(Unreachable(limited.clone())));
     let (project, prod) = app.create_project(&c.owner.auth, c.owner.workspace_id, "later").await;
     let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
     c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
-    // How long the name waits for its next try after a failure, when it has been known for `known`.
-    let waits = |known: &'static str| {
-        let host = &host;
-        async move {
-            sqlx::query("UPDATE platform_hosts SET created_at = now() - $1::interval, next_check_at = now()")
-                .bind(known)
-                .execute(&app.owner_db)
-                .await
-                .unwrap();
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
-            oxarium_backend::compute::platform_hosts::sweep(&app.state, deadline).await;
-            let (status, minutes): (String, f64) = sqlx::query_as(
-                "SELECT status, extract(epoch FROM next_check_at - updated_at)::float8 / 60 \
-                   FROM platform_hosts WHERE hostname = $1",
-            )
-            .bind(host)
-            .fetch_one(&app.owner_db)
+    // How many minutes the name waits for its next try after a failure.
+    let fails = async || {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
+        oxarium_backend::compute::platform_hosts::sweep(&app.state, deadline).await;
+        let (status, minutes): (String, f64) = sqlx::query_as(
+            "SELECT status, extract(epoch FROM next_check_at - updated_at)::float8 / 60 \
+               FROM platform_hosts WHERE hostname = $1",
+        )
+        .bind(&host)
+        .fetch_one(&app.owner_db)
+        .await
+        .unwrap();
+        assert_eq!(status, "failed");
+        (minutes * 10.0).round() / 10.0
+    };
+    // The same when it has been known for `known`.
+    let waits = async |known: &'static str| {
+        sqlx::query("UPDATE platform_hosts SET created_at = now() - $1::interval, next_check_at = now()")
+            .bind(known)
+            .execute(&app.owner_db)
             .await
             .unwrap();
-            assert_eq!(status, "failed");
-            minutes.round()
-        }
+        fails().await
     };
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
-    oxarium_backend::compute::platform_hosts::sweep(&app.state, deadline).await;
-    assert_eq!(waits("10 seconds").await, 15.0, "at least a quarter of an hour");
+    assert_eq!(fails().await, 0.5, "the first failure");
+    assert_eq!(waits("40 seconds").await, 15.0, "at least a quarter of an hour");
     assert_eq!(waits("3 hours").await, 180.0, "as long as it has been known");
     assert_eq!(waits("40 days").await, 1440.0, "a day at most");
+
+    // As a name that nothing was asked for yet.
+    let anew = "UPDATE platform_hosts SET status = 'issuing', status_message = NULL";
+    sqlx::query(anew).execute(&app.owner_db).await.unwrap();
+    limited.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(waits("40 seconds").await, 15.0, "no second order where the CA takes none");
 }
 
 /// The status page's app routing reading: a router rolling to a new generation (its previous one
