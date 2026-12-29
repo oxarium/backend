@@ -1624,6 +1624,33 @@ async fn the_projects_services_find_it_from_their_next_start_on() {
     assert_eq!(shop.seen(id).await["latest_deployment"], Value::Null, "what is there goes on");
 }
 
+/// On the way back to an older release the installer takes the word for it out of the settings, because the agent there
+/// would refuse them. With this release they have it again, without a new start.
+#[tokio::test]
+async fn after_a_way_back_the_projects_services_find_it_again() {
+    let shop = Shop::start().await;
+    let (production, owner) = (shop.production, shop.server.owner.auth.clone());
+    let image = format!("{}/acme/site@{}", shop.server.registry.host, digest(&image("acme/site").0));
+    let code = json!({ "source": { "type": "images", "images": { "web": image }, "config": "[services.web]\nkind = \"web\"\n" } });
+    let r = shop.server.app.post(&format!("/v1/environments/{production}/deployments"), &owner, code).await;
+    r.assert(StatusCode::CREATED, "");
+    shop.ready(r.id_at("/id")).await;
+    shop.adds(json!({ "slug": "cache" })).await;
+    let restarted = shop.server.restart(production, json!({})).await;
+    shop.ready(restarted).await;
+    shop.server.rest().await;
+    let before = shop.own().await;
+    assert_eq!(before["web"]["stack"], json!({ "id": production, "joins": true }));
+
+    let out = "UPDATE instances SET spec = spec - 'stack' WHERE spec #> '{stack,joins}' = 'true'";
+    assert_eq!(sqlx::query(out).execute(&shop.server.app.owner_db).await.unwrap().rows_affected(), 1);
+    assert!(shop.own().await["web"]["stack"].is_null());
+    // What it does first of all after its start.
+    oxarium_backend::compute::resync(&shop.server.app.state).await;
+    shop.server.rest().await;
+    assert_eq!(shop.own().await, before);
+}
+
 /// Names lead to containers of the same server only.
 #[tokio::test]
 async fn the_projects_services_go_to_its_server() {

@@ -2408,6 +2408,12 @@ async fn steady(
                     *slot = value.clone();
                 }
             }
+            // The way back to an older release takes it out (self-host.md "rollback"). Whatever has begun beside an add-on
+            // finds it again.
+            let beside = |added: repo::addons::Beside| added.since < inst.created_at;
+            if next["stack"].is_null() && spec::joins(&fresh) && world.added.is_some_and(beside) {
+                next["stack"] = fresh["stack"].clone();
+            }
             if next != inst.spec {
                 repo::fleet::lock_nodes(conn, &[inst.node_id]).await?;
                 if repo::compute::set_instance_spec(conn, inst.id, &next).await? {
