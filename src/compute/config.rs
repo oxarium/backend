@@ -12,7 +12,7 @@ use crate::domain::ServiceKind;
 
 pub const FILE_MAX_BYTES: usize = 64 * 1024;
 pub const BUILDERS: &[&str] =
-    &["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php"];
+    &["auto", "dockerfile", "nextjs", "vite", "static", "node", "bun", "go", "rust", "python", "php", "ruby"];
 pub const DEFAULT_PORT: u16 = 8080;
 /// Disks of a service.
 const MAX_DISKS: usize = 8;
