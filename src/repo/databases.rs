@@ -1083,6 +1083,29 @@ pub async fn db_router_versions(db: impl PgExecutor<'_>, identity: &str) -> Resu
     .await
 }
 
+/// Whether every router that an app could be led to has its port for connections with TLS open.
+pub async fn routers_have_tls(db: impl PgExecutor<'_>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(COALESCE(r.pg_tls, false)), false) FROM instances i \
+         JOIN system_workloads w ON w.id = i.workload_id AND w.spec->>'identity' = 'db-router' \
+         JOIN nodes n ON n.id = i.node_id AND n.status <> 'removed' AND n.health <> 'down' \
+         LEFT JOIN router_reports r ON r.instance_id = i.id",
+    )
+    .fetch_one(db)
+    .await
+}
+
+/// The names that the project of an environment has for the port of its database.
+pub async fn names_of_the_port(db: impl PgExecutor<'_>, environment_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT n.key FROM databases d, jsonb_each_text(d.names) n \
+         WHERE d.environment_id = $1 AND d.status <> 'deleting' AND n.value = 'port'",
+    )
+    .bind(environment_id)
+    .fetch_all(db)
+    .await
+}
+
 /// The latest version one router instance reported.
 pub async fn router_version(db: impl PgExecutor<'_>, instance_id: Uuid) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT router_version FROM router_reports WHERE instance_id = $1")
@@ -1385,19 +1408,23 @@ pub async fn record_router_report(
     instance_id: Uuid,
     node_id: Uuid,
     version: &str,
+    pg_tls: bool,
     stats: &[RouterStat<'_>],
 ) -> Result<bool, sqlx::Error> {
     let new_version: bool = sqlx::query_scalar(
         "WITH before AS (SELECT router_version FROM router_reports WHERE instance_id = $1) \
-         INSERT INTO router_reports (instance_id, node_id, router_version, databases) VALUES ($1, $2, $3, $4) \
+         INSERT INTO router_reports (instance_id, node_id, router_version, databases, pg_tls) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (instance_id) DO UPDATE SET node_id = EXCLUDED.node_id, \
-           router_version = EXCLUDED.router_version, databases = EXCLUDED.databases, reported_at = now() \
+           router_version = EXCLUDED.router_version, databases = EXCLUDED.databases, pg_tls = EXCLUDED.pg_tls, \
+           reported_at = now() \
          RETURNING router_version IS DISTINCT FROM (SELECT b.router_version FROM before b)",
     )
     .bind(instance_id)
     .bind(node_id)
     .bind(version)
     .bind(i32::try_from(stats.len()).unwrap_or(i32::MAX))
+    .bind(pg_tls)
     .fetch_one(&mut *conn)
     .await?;
     if stats.is_empty() {

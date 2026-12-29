@@ -944,6 +944,9 @@ pub struct ServiceCertResponse {
 #[derive(Debug, Deserialize)]
 pub struct RouterReport {
     pub router_version: String,
+    /// Its port for connections with TLS is open. Older ones have none.
+    #[serde(default)]
+    pub pg_tls: bool,
     #[serde(default)]
     pub databases: Vec<RouterDatabaseReport>,
 }

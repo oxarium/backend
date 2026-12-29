@@ -74,6 +74,9 @@ pub struct ServiceConfig {
     /// ready. Set as `address` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub template: bool,
+    /// Its code takes a database only with TLS. Set as `address` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub database_tls: bool,
     /// Set for the services of a compose file, by its deployments only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<Box<Compose>>,
@@ -1077,6 +1080,8 @@ service = "api"
         assert_eq!(rejected(text).key.as_deref(), Some("services.web.address"));
         let text = "[services.web]\nkind = \"web\"\ntemplate = true\n";
         assert_eq!(rejected(text).key.as_deref(), Some("services.web.template"));
+        let text = "[services.web]\nkind = \"web\"\ndatabase_tls = true\n";
+        assert_eq!(rejected(text).key.as_deref(), Some("services.web.database_tls"));
 
         let compose = Compose {
             name: "My_App".into(),

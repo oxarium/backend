@@ -30,6 +30,8 @@ pub const PLATFORM_ROLE: &str = "platform";
 pub const DATA_API_LOGINS: [&str; 2] = ["authenticator", "oxa_service"];
 pub const HOST: &str = "db.oxarium.internal";
 pub const PORT: u16 = 5432;
+/// The same for whoever takes a database only with TLS (contract "The DB router").
+pub const TLS_PORT: u16 = 5433;
 /// Full backups kept (both tiers: daily keeps 7, pitr has a 7-day window).
 pub const RETAIN_FULL: u32 = 7;
 pub const RETENTION_DAYS: i32 = 7;

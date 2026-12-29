@@ -168,12 +168,23 @@ fn router_spec_with(ipam: Ipam, control: ControlListener, memory_mb: u32, image:
         identity: Some(ROUTER_WORKLOAD.to_owned()),
         network: "host".to_owned(),
         host_ports: vec![
-            HostPort { port: spec::PORT, interface: "overlay".to_owned(), allow_from: fleet_ranges },
+            HostPort { port: spec::PORT, interface: "overlay".to_owned(), allow_from: fleet_ranges.clone() },
+            HostPort { port: spec::TLS_PORT, interface: "overlay".to_owned(), allow_from: fleet_ranges },
             HostPort { port: ROUTER_CONTROL_PORT, interface: control.interface().to_owned(), allow_from: Vec::new() },
             HostPort { port: ROUTER_HEALTH_PORT, interface: "loopback".to_owned(), allow_from: Vec::new() },
         ],
         egress_to: None,
     }
+}
+
+/// Whether an app can have its database with TLS: every router has a port for that, and every server lets its apps go
+/// there.
+pub async fn tls_is_there(conn: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+    if !repo::databases::routers_have_tls(&mut *conn).await? {
+        return Ok(false);
+    }
+    let agents = repo::app_databases::agents(&mut *conn).await?;
+    Ok(agents.iter().all(|(_, version)| crate::fleet::agent_knows(version.as_deref(), crate::fleet::DB_TLS_SINCE)))
 }
 
 /// Creates or updates the built-in `db-router` workload (idempotent; every
@@ -409,6 +420,8 @@ mod tests {
         let wide = ControlListener { ip: None, port: 7432 };
         let spec = router_spec_with(ipam, wide, 256, "r");
         assert_eq!(control(&spec), "advertise");
+        let of_apps: Vec<u16> = spec.host_ports.iter().filter(|p| p.interface == "overlay").map(|p| p.port).collect();
+        assert_eq!(of_apps, [5432, 5433]);
         assert!(!spec.env.contains_key("OXARIUM_ROUTER_CONTROL_LISTEN"));
         assert_eq!(wide.addr(advertise), SocketAddr::new(advertise, 7432));
 

@@ -9,6 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::agent::SimAgent;
+use common::http_router::HttpRouterSim;
 use common::s3::tar_zst;
 use common::server::{DATABASES, Server};
 use common::{Auth, Resp};
@@ -539,6 +540,50 @@ async fn rails_has_a_schema_for_each_of_its_databases() {
     let now = shop.container(&third).await["secret_env"].clone();
     assert!(now["DATABASE_URL"] != has["DATABASE_URL"]);
     assert_eq!(now["QUEUE_DATABASE_URL"], into(&now["DATABASE_URL"], "queue"));
+}
+
+/// Code that takes its database only with TLS gets the port that has it, in every name that leads there, as soon as the
+/// routers have one and the server lets apps go to it. What a deployment has stays with it.
+#[tokio::test]
+async fn code_that_takes_its_database_with_tls_only() {
+    let mut shop = Shop::start().await;
+    // The database's router, as the server that runs it knows it. It speaks to the console like the other one.
+    let runs = shop.server.node.desired(0, 0).await.body;
+    let router = runs["instances"].as_array().unwrap().iter().find(|i| i["spec"]["identity"] == "db-router");
+    let router = router.expect("a database router")["id"].as_str().unwrap().parse().unwrap();
+    let router = HttpRouterSim::start(&shop.server.node, router).await;
+    let says = async |said: Value| {
+        router.call("POST", "/agent/v1/router/report", Some(&said)).await.assert(204, "");
+    };
+    let needs = |tls: bool| json!({ "database": { "DB_PORT": "port" }, "release": "bin/migrate", "tls": tls });
+    let has = |container: &Value| {
+        let of = |name: &str| container["secret_env"][name].as_str().unwrap().to_owned();
+        let port = |url: String| url.split_once(".internal:").unwrap().1.split_once('/').unwrap().0.to_owned();
+        [port(of("DATABASE_URL")), port(of("DATABASE_MIGRATION_URL")), of("DB_PORT")]
+    };
+    // The router has no such port yet, and then the server does not lead there.
+    says(json!({ "router_version": "0.7.0", "databases": [] })).await;
+    let first = shop.deploys(shop.production, needs(true)).await;
+    assert_eq!(has(&shop.container(&first).await), ["5432"; 3]);
+    says(json!({ "router_version": "0.8.0", "pg_tls": true, "databases": [] })).await;
+    let second = shop.deploys(shop.production, needs(true)).await;
+    assert_eq!(has(&shop.container(&second).await), ["5432"; 3]);
+
+    shop.server.node.version = "0.9.0-sim".to_owned();
+    shop.server.run().await;
+    let (third, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    shop.ends(&build, built(needs(true))).await;
+    assert_eq!(has(&shop.runs_once().await), ["5433"; 3], "the command before the release as well");
+    let third = shop.ready(third).await;
+    assert_eq!(has(&shop.container(&third).await), ["5433"; 3]);
+    // Another version of the code may do without, and the one from before comes back as it was.
+    let fourth = shop.deploys(shop.production, needs(false)).await;
+    assert_eq!(has(&shop.container(&fourth).await), ["5432"; 3]);
+    let back = format!("/v1/environments/{}/rollback", shop.production);
+    let r = shop.server.app.post_empty(&back, shop.owner()).await;
+    r.assert(StatusCode::CREATED, "");
+    let fifth = shop.ready(r.id_at("/id")).await;
+    assert_eq!(has(&shop.container(&fifth).await), ["5433"; 3]);
 }
 
 /// Nobody knows what new code needs: a version that does not serve yet gets twice the memory that it has run out of.
