@@ -40,6 +40,14 @@ CONCEPTS = """\
   change tables too, as most frameworks expect. They belong to `migration` as well, so row level
   security binds `app` only with `FORCE ROW LEVEL SECURITY`, or where the project has said that its
   server obeys it. In an older database it reads and writes rows.
+- **Data API**: the project's tables and functions over HTTPS, for its pages and for servers (`/rest/v1` at the project's
+  address; code written with `supabase-js` stays as it is). Off until an admin switches it on; `oxa data-api enable` asks
+  for that. A visitor reads or writes a table only where row level security is on and a policy lets them, so write the
+  policies in the migration that makes the table.
+- **Realtime**: a switch of its own in the Data API. Pages hear of messages and of who is there (`channel()`, `send()`,
+  `track()`), and of rows as they change, in tables that a migration adds: `ALTER PUBLICATION supabase_realtime ADD TABLE …`.
+  Whoever has the public key may join any channel that is not private. Who may be in a private one is what policies on
+  `realtime.messages` say. `realtime.send` and `realtime.broadcast_changes` send from the database.
 - **Repository**: the Git repository that a project may be linked to; an admin links it in the dashboard. The
   server fetches and builds it: with every push once its host tells the server of them, and with
   `oxa deploy --from-git`.
