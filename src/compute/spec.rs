@@ -334,6 +334,21 @@ pub fn open_variables(
     Ok(out)
 }
 
+/// Code that takes a database only with TLS gets the port that has it, wherever its variables lead to one of ours.
+/// `ports`: the names that it has for the port alone. On that port a client that does not ask for TLS has none, as on
+/// the usual one: the other services of the deployment go on as they are.
+pub fn with_tls(variables: &mut BTreeMap<String, String>, ports: &[String]) {
+    use crate::db::spec::{HOST, PORT, TLS_PORT};
+    let (usual, with_tls) = (format!("{HOST}:{PORT}"), format!("{HOST}:{TLS_PORT}"));
+    for (name, value) in variables {
+        if value.contains(&usual) {
+            *value = value.replace(&usual, &with_tls);
+        } else if ports.contains(name) && *value == PORT.to_string() {
+            *value = TLS_PORT.to_string();
+        }
+    }
+}
+
 /// What a deployment keeps sealed: its id, the key's, and the text.
 pub type SealedRow = (Uuid, String, Vec<u8>);
 
@@ -693,6 +708,27 @@ mod tests {
         assert!(spec.get("image_pull").is_none());
         assert!(spec.get("command").is_none());
         assert_eq!(env_source(&spec), Some(Uuid::from_u128(5)));
+    }
+
+    #[test]
+    fn a_database_with_tls_has_a_port_of_its_own() {
+        let at = |port: u16| format!("postgres://app.k3x9p2m7q4r8tz:pw@db.oxarium.internal:{port}/main");
+        let elsewhere = "postgres://me:pw@db.example.com:5432/shop".to_owned();
+        let mut variables = BTreeMap::from([
+            ("DATABASE_URL".to_owned(), at(5432)),
+            ("CACHE_DATABASE_URL".to_owned(), at(5432) + "?schema_search_path=cache"),
+            ("JDBC".to_owned(), "jdbc:postgresql://db.oxarium.internal:5432/main".to_owned()),
+            ("OLD_DATABASE_URL".to_owned(), elsewhere.clone()),
+            ("DB_HOST".to_owned(), "db.oxarium.internal".to_owned()),
+            ("DB_PORT".to_owned(), "5432".to_owned()),
+            ("OLD_PORT".to_owned(), "5432".to_owned()),
+        ]);
+        with_tls(&mut variables, &["DB_PORT".to_owned()]);
+        assert_eq!((&variables["DATABASE_URL"], &variables["OLD_DATABASE_URL"]), (&at(5433), &elsewhere));
+        assert_eq!(variables["CACHE_DATABASE_URL"], at(5433) + "?schema_search_path=cache");
+        assert_eq!(variables["JDBC"], "jdbc:postgresql://db.oxarium.internal:5433/main");
+        let rest = ["DB_HOST", "DB_PORT", "OLD_PORT"].map(|name| variables[name].as_str());
+        assert_eq!(rest, ["db.oxarium.internal", "5433", "5432"]);
     }
 
     /// Somebody's own image may have a web server in front of the app. Our templates have none, and who has named a path

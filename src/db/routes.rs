@@ -848,8 +848,15 @@ pub async fn record_report(
         })
         .collect();
     let mut tx = state.db.begin().await?;
-    let new_version =
-        repo::databases::record_router_report(&mut tx, instance_id, node_id, &report.router_version, &stats).await?;
+    let new_version = repo::databases::record_router_report(
+        &mut tx,
+        instance_id,
+        node_id,
+        &report.router_version,
+        report.pg_tls,
+        &stats,
+    )
+    .await?;
     repo::databases::record_router_metrics(&mut tx, &counts).await?;
     // Until its version is known a router gets routes without the newer roles ([`snapshot_for`]). The
     // gates below may be open already (a restored server brings them back so): then only this gives it the rest.

@@ -759,6 +759,8 @@ pub struct BuiltService {
     pub release: Option<String>,
     /// The names under which its code reads its own address, and which part of it each takes.
     pub address: BTreeMap<String, String>,
+    /// Its code takes a database only with TLS.
+    pub database_tls: bool,
 }
 
 /// What a finished build hands to its deployment.
@@ -787,6 +789,9 @@ fn as_built(config: &Value, built: Option<&BuiltService>) -> Value {
         }
         if built.builder.as_deref().is_some_and(|builder| builder != "dockerfile") {
             keys.insert("template".to_owned(), json!(true));
+        }
+        if built.database_tls {
+            keys.insert("database_tls".to_owned(), json!(true));
         }
     }
     config

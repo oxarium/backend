@@ -756,7 +756,11 @@ async fn advance(
                 // The release (and the release command) take the
                 // environment's variables as they are now.
                 let sealed = repo::compute::sealed_variables(&mut *conn, world.env.id).await?;
-                let variables = spec::open_variables(cx.state, world.env.id, sealed)?;
+                let mut variables = spec::open_variables(cx.state, world.env.id, sealed)?;
+                if takes_tls_only(conn, d).await? {
+                    let ports = repo::databases::names_of_the_port(&mut *conn, world.env.id).await?;
+                    spec::with_tls(&mut variables, &ports);
+                }
                 let snapshot = spec::seal_env(&cx.state.keyring, d.id, &variables)?;
                 drop(variables);
                 repo::compute::put_deployment_env(&mut *conn, d.id, &snapshot).await?;
@@ -898,6 +902,13 @@ async fn what_it_needs(
     }
     cx.again(NEW_DATABASE_RECHECK_S);
     Ok(Some(false))
+}
+
+/// Whether a service of this deployment takes a database only with TLS, and there is a port for that.
+async fn takes_tls_only(conn: &mut PgConnection, d: &DeploymentRow) -> AppResult<bool> {
+    let services = repo::compute::deployment_services(&mut *conn, &[d.id]).await?;
+    let does = services.iter().any(|s| ServiceConfig::from_stored(&s.config).database_tls);
+    Ok(does && crate::db::tls_is_there(conn).await?)
 }
 
 enum JobStatus {

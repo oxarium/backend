@@ -776,6 +776,7 @@ fn built_services(report: &Value, none: bool) -> Result<Vec<BuiltService>, Strin
             duration_ms: s.get("duration_ms").and_then(Value::as_i64).filter(|n| *n >= 0),
             release: s.pointer("/needs/release").and_then(config::release_command),
             address: needs::own_address(&s["needs"]),
+            database_tls: s["needs"]["tls"] == true,
         });
     }
     Ok(out)
