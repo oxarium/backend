@@ -190,6 +190,14 @@ impl Shop {
         instances.iter().find(|i| i["kind"] == "postgres").and_then(of).unwrap_or_else(|| panic!("{name}: {}", r.body))
     }
 
+    /// The schemas that the server is told to make.
+    async fn schemas(&self) -> Value {
+        let r = self.server.node.desired(0, 0).await;
+        r.assert(200, "");
+        let instances = r.body["instances"].as_array().unwrap();
+        instances.iter().find(|i| i["kind"] == "postgres").map(|i| i["spec"]["schemas"].clone()).unwrap()
+    }
+
     async fn names_of_services(&self) -> Value {
         let r = self.server.app.get(&format!("/v1/projects/{}/services", self.project), self.owner()).await;
         r.assert(StatusCode::OK, "");
@@ -473,6 +481,55 @@ async fn code_may_change_the_tables_of_its_database() {
     assert_eq!(shop.login("app").await.get("as_owner"), None);
     shop.deploys(shop.production, laravel()).await;
     assert_eq!(shop.login("app").await["as_owner"], true);
+}
+
+/// Rails has a database for its cache and one for its jobs: each is a schema of the one that the environment has.
+#[tokio::test]
+async fn rails_has_a_schema_for_each_of_its_databases() {
+    let mut shop = Shop::start().await;
+    shop.server.node.version = "0.9.0-sim".to_owned();
+    shop.server.run().await;
+    let rails = |more: &[&str]| {
+        let mut names: serde_json::Map<String, Value> = more
+            .iter()
+            .map(|name| (format!("{}_DATABASE_URL", name.to_uppercase()), json!(format!("schema:{name}"))))
+            .collect();
+        names.insert("TOAST_DATABASE_URL".to_owned(), json!("schema:pg_toast"));
+        json!({
+            "secrets": { "SECRET_KEY_BASE": "hex:64" }, "database": names, "release": "bundle exec rails db:prepare",
+            "values": { "SOLID_QUEUE_IN_PUMA": "true", "OXARIUM_URL": "x", "LINES": "a\nb" },
+        })
+    };
+    let (first, build) = shop.begins(shop.owner(), shop.production, json!({})).await;
+    shop.ends(&build, built(rails(&["cache"]))).await;
+    let once = shop.runs_once().await["secret_env"].clone();
+    let first = shop.ready(first).await;
+    assert_eq!(first["needs"]["made"], json!(["CACHE_DATABASE_URL", "SECRET_KEY_BASE", "SOLID_QUEUE_IN_PUMA"]));
+    let container = shop.container(&first).await;
+    let has = &container["secret_env"];
+    let into = |url: &Value, schema: &str| json!(format!("{}?schema_search_path={schema}", url.as_str().unwrap()));
+    assert_eq!(has["CACHE_DATABASE_URL"], into(&has["DATABASE_URL"], "cache"));
+    assert_eq!(once["CACHE_DATABASE_URL"], into(&has["DATABASE_MIGRATION_URL"], "cache"), "the owner makes the tables");
+    assert_eq!((&has["SOLID_QUEUE_IN_PUMA"], has.get("LINES")), (&json!("true"), None));
+    assert_eq!(shop.schemas().await, json!(["cache"]));
+
+    // Another one comes with a later version, and somebody has said that no jobs run beside the site.
+    shop.sets(shop.owner(), shop.production, "SOLID_QUEUE_IN_PUMA", json!({ "value": "" }))
+        .await
+        .assert(StatusCode::OK, "");
+    let second = shop.deploys(shop.production, rails(&["cache", "queue"])).await;
+    assert_eq!(second["needs"]["made"], json!(["QUEUE_DATABASE_URL"]));
+    assert_eq!(shop.schemas().await, json!(["cache", "queue"]));
+
+    // Another password is one in all of them.
+    let database = shop.database(shop.production).await.id_at("/id");
+    let rotate = format!("/v1/databases/{database}/credentials/rotate");
+    let r = shop.server.app.post(&rotate, shop.owner(), json!({ "role": "app" })).await;
+    r.assert(StatusCode::NO_CONTENT, "");
+    let third = shop.deploys(shop.production, rails(&["cache", "queue"])).await;
+    let now = shop.container(&third).await["secret_env"].clone();
+    assert!(now["DATABASE_URL"] != has["DATABASE_URL"]);
+    assert_eq!(now["QUEUE_DATABASE_URL"], into(&now["DATABASE_URL"], "queue"));
 }
 
 /// Nobody knows what new code needs: a version that does not serve yet gets twice the memory that it has run out of.

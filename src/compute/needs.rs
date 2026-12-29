@@ -27,7 +27,8 @@ use crate::service::{AuditCtx, addons, databases, variables};
 use crate::state::AppState;
 use crate::validation::is_variable_key;
 
-/// The names that a project has, and what each takes: a part of an address, or `type:` and a word.
+/// The names that a project has, and what each takes: a part of an address, `type:` and a word, or `schema:` and the name
+/// of a schema ([`schema_of`]).
 pub type Names = BTreeMap<String, String>;
 
 /// Names of one deployment, of all kinds together.
@@ -54,6 +55,8 @@ pub struct Wants {
     /// Services that keep their data in a file beside their code.
     pub disks: Vec<NeededDisk>,
     pub addons: BTreeMap<String, Names>,
+    /// What they are told for good, as long as nobody says otherwise.
+    pub values: Names,
     pub variables: Vec<NeededVariable>,
     /// Names under which they read their own address. Each service gets its own one ([`own_address`]).
     pub address: BTreeSet<String>,
@@ -83,9 +86,26 @@ pub(crate) fn is_part(part: &str) -> bool {
     }
 }
 
+/// Rails has databases beside its own: for its cache, its jobs, its open pages. Each is a schema of the one that the
+/// environment has, for Rails makes the tables of each only where it finds nothing yet. The server makes the schema,
+/// the name leads into it.
+pub(crate) fn schema_of(part: &str) -> Option<&str> {
+    const OURS: [&str; 7] =
+        ["auth", "auth_private", "extensions", "information_schema", "public", "realtime", "storage"];
+    let name = part.strip_prefix("schema:")?;
+    let begins = name.starts_with(|c: char| c.is_ascii_lowercase()) && !name.starts_with("pg_");
+    let is_plain = name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    (begins && is_plain && name.len() <= 40 && !OURS.contains(&name)).then_some(name)
+}
+
 /// Where something is: whoever has set this one has an address of their own.
 pub(crate) fn is_address(part: &str) -> bool {
     matches!(part, "host" | "url" | "direct_url")
+}
+
+/// Whether a variable can be told this for good.
+fn is_plain_value(value: &str) -> bool {
+    (1..=100).contains(&value.len()) && !value.chars().any(char::is_control)
 }
 
 /// Whether somebody can have a variable of this name. `DATABASE_URL` is the platform's as soon as the environment has a
@@ -248,7 +268,8 @@ async fn give_disk(
 impl Wants {
     fn len(&self) -> usize {
         let addons: usize = self.addons.values().map(Names::len).sum();
-        self.secrets.len() + self.database.as_ref().map_or(0, Names::len) + addons + self.variables.len()
+        let database = self.database.as_ref().map_or(0, Names::len);
+        self.secrets.len() + database + addons + self.values.len() + self.variables.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -268,8 +289,10 @@ impl Wants {
             }
         };
         add(&mut self.secrets, &said["secrets"], |text| form(text).is_some(), true);
+        add(&mut self.values, &said["values"], is_plain_value, true);
         if said["database"].is_object() {
-            add(self.database.get_or_insert_default(), &said["database"], is_part, true);
+            let right = |part: &str| is_part(part) || schema_of(part).is_some();
+            add(self.database.get_or_insert_default(), &said["database"], right, true);
         }
         for slug in ADDONS.into_iter().filter(|slug| said["addons"][slug].is_object()) {
             add(self.addons.entry(slug.to_owned()).or_default(), &said["addons"][slug], is_part, false);
@@ -320,6 +343,8 @@ pub async fn will_make(
         all.extend(file.missing.into_iter().cloned());
     }
     all.extend(wants.secrets.keys().filter(|name| !has.contains_key(*name)).cloned());
+    let told = wants.values.iter().filter(|(name, _)| !has.contains_key(*name));
+    all.extend(told.map(|(name, value)| format!("{name}={value}")));
     all.extend(addons::for_code(conn, state, env.id, wants).await?.told());
     Ok(all)
 }
@@ -357,13 +382,17 @@ pub async fn settle(
             asked.extend(names.keys().map(ask));
         } else if let Some(id) = there {
             needs.database = Some("there".to_owned());
-            needs.made = databases::add_names(conn, state, env.id, id, names).await?;
+            let (new, told) = databases::add_names(conn, state, env.id, id, names).await?;
+            effects.merge(told);
+            needs.made = new;
         } else if state.config.databases.enabled() {
             let to = repo::environments::get_ref(&mut *conn, env.id).await?.ok_or_else(AppError::not_found)?;
             let (id, made) = databases::create_for_code(conn, state, &audit, &to).await?;
             effects.merge(made);
             needs.database = Some("made".to_owned());
-            needs.made = databases::add_names(conn, state, env.id, id, names).await?;
+            let (new, told) = databases::add_names(conn, state, env.id, id, names).await?;
+            effects.merge(told);
+            needs.made = new;
         } else {
             asked.push(ask(&"DATABASE_URL".to_owned()));
             asked.extend(names.keys().map(ask));
@@ -386,6 +415,11 @@ pub async fn settle(
     }
     for (name, form) in wants.secrets.iter().filter(|(name, _)| !has.contains_key(*name)) {
         if variables::make(conn, state, &audit, env, name, &new_key(form)?).await? {
+            needs.made.push(name.clone());
+        }
+    }
+    for (name, value) in wants.values.iter().filter(|(name, _)| !has.contains_key(*name)) {
+        if variables::add(&mut *conn, state, &audit, env, name, value).await? {
             needs.made.push(name.clone());
         }
     }
@@ -426,6 +460,20 @@ mod tests {
 
     fn names(of: &[(&str, &str)]) -> Names {
         of.iter().map(|(name, part)| ((*name).to_owned(), (*part).to_owned())).collect()
+    }
+
+    #[test]
+    fn a_schema_has_a_plain_name_of_its_own() {
+        for part in ["schema:cache", "schema:queue_2", "schema:cable"] {
+            assert_eq!(schema_of(part), part.strip_prefix("schema:"), "{part}");
+        }
+        let long = format!("schema:{}", "a".repeat(41));
+        let not =
+            ["cache", "schema:", "schema:Cache", "schema:_x", "schema:2nd", "schema:a-b", "schema:a b", "schema:a;b"];
+        for part in not.into_iter().chain(["schema:pg_toast", "schema:public", "schema:auth", "schema:realtime", &long])
+        {
+            assert_eq!(schema_of(part), None, "{part}");
+        }
     }
 
     #[test]
