@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use crate::compute::needs::schema_of;
 use crate::crypto::{Aad, new_db_login, new_db_ref, random_array, sha256};
 use crate::db::console;
 use crate::db::controller::{self, Effects};
@@ -310,8 +311,14 @@ async fn write_names(
                 let password = role_password(conn, state, row.id, migration).await?;
                 spec::connection_url(migration, &row.db_ref, &password)
             }
-            // The word that the project has for this kind of database.
-            word => word.strip_prefix("type:").unwrap_or_default().to_owned(),
+            part => match schema_of(part) {
+                Some(schema) => {
+                    let url = spec::connection_url(app, &row.db_ref, &role_password(conn, state, row.id, app).await?);
+                    format!("{url}?schema_search_path={schema}")
+                }
+                // The word that the project has for this kind of database.
+                None => part.strip_prefix("type:").unwrap_or_default().to_owned(),
+            },
         };
         write_managed(conn, state, environment_id, name, &value).await?;
     }
@@ -319,17 +326,17 @@ async fn write_names(
 }
 
 /// Gives the parts of the address of an environment's database the names that its project has for them. What somebody
-/// has set stays. Answers with the new ones.
+/// has set stays. Answers with the new ones, and what the server has to be told: it makes their schemas.
 pub async fn add_names(
     conn: &mut PgConnection,
     state: &AppState,
     environment_id: Uuid,
     database_id: Uuid,
     names: &BTreeMap<String, String>,
-) -> AppResult<Vec<String>> {
-    let Some(row) = repo::databases::lock_one(conn, database_id).await? else { return Ok(Vec::new()) };
+) -> AppResult<(Vec<String>, Effects)> {
+    let Some(row) = repo::databases::lock_one(conn, database_id).await? else { return Ok(Default::default()) };
     if row.status == "deleting" {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let has = repo::variables::keys(&mut *conn, environment_id).await?;
     let mut all = row.names.0.clone();
@@ -339,12 +346,16 @@ pub async fn add_names(
         None => !has.contains_key(name),
     });
     if new.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     write_names(conn, state, environment_id, &row, &new).await?;
     all.extend(new.clone());
     repo::databases::set_names(&mut *conn, row.id, &all).await?;
-    Ok(new.into_keys().collect())
+    let mut effects = Effects::default();
+    if new.values().any(|part| schema_of(part).is_some()) {
+        effects.bumped = controller::respec(conn, state, row.id).await?;
+    }
+    Ok((new.into_keys().collect(), effects))
 }
 
 /// The stored password of a role (to rewrite managed variables).
@@ -1866,7 +1877,7 @@ async fn rotate_locked(
         let url = spec::connection_url(role.as_str(), &row.db_ref, &minted.password);
         write_managed(conn, state, env, key, &url).await?;
         let of_the_role = |part: &str| match role {
-            DbRole::App => matches!(part, "password" | "url"),
+            DbRole::App => matches!(part, "password" | "url") || schema_of(part).is_some(),
             _ => part == "direct_url",
         };
         let mut names = row.names.0.clone();

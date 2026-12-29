@@ -5,10 +5,13 @@
 //! added while a node's desired state is serialized ([`inject_secrets`]),
 //! so they never sit in plaintext in the database.
 
+use std::collections::BTreeSet;
+
 use data_encoding::BASE64;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::compute::needs::schema_of;
 use crate::config::{BackupStorage, Edition};
 use crate::domain::{DatabaseKind, DatabaseTier};
 use crate::objects::keys::Principal;
@@ -192,6 +195,8 @@ pub struct SpecInput<'a> {
     pub data_api_known: bool,
     /// The node's agent knows `roles[].as_owner` ([`crate::fleet::AS_OWNER_SINCE`]).
     pub as_owner_known: bool,
+    /// The node's agent knows `schemas` ([`crate::fleet::COMPOSE_SINCE`]).
+    pub schemas_known: bool,
     /// The project's Data API setting (project databases only).
     pub data_api: Option<&'a DataApiRow>,
     /// The databases of the apps in it (the kind `apps` only).
@@ -309,6 +314,15 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     });
     if let Some(data_api) = data_api {
         spec["data_api"] = data_api;
+    }
+    // The names that a project has for its database say which ones it wants.
+    let mut schemas: BTreeSet<&str> = db.names.0.values().filter_map(|part| schema_of(part)).collect();
+    // An agent takes no more, and refuses the whole of what asks for it.
+    while schemas.len() > 16 {
+        schemas.pop_last();
+    }
+    if project_db && input.schemas_known && !schemas.is_empty() {
+        spec["schemas"] = json!(schemas);
     }
     if db.kind == DatabaseKind::Apps {
         spec["settings"]["max_connections"] =
