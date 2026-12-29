@@ -1177,6 +1177,43 @@ async fn recreate_when_the_new_set_does_not_fit() {
     assert_eq!(instances(&roomy.desired(&roomy.node).await).len(), 1);
 }
 
+/// Who reads that a deployment is ready can open its page at once: the router has the new version by then.
+#[tokio::test]
+async fn ready_is_said_once_the_router_knows() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (project, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    let host = format!("web-{}.{APPS_DOMAIN}", c.project_ref(project).await);
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    let has = Mutex::new(c.router.snapshot().await);
+    // As a router does: it takes what is new, then asks for what comes after that.
+    let router = async {
+        loop {
+            let since = has.lock().unwrap().generation();
+            let r = c.router.routes(since, 5).await;
+            if r.status == 200 {
+                *has.lock().unwrap() = Routes(r.body);
+            }
+        }
+    };
+    let releases = async {
+        for n in 2..6 {
+            let r = c.deploy(owner, prod, json!({ "web": image("web", n) }), None).await;
+            assert_eq!(c.finish(uuid_at(&r.body, "/id")).await["status"], "ready");
+            let routes = has.lock().unwrap().clone();
+            let desired = c.desired(&c.node).await;
+            let new = of_service(&desired, "web").into_iter().find(|i| i["spec"]["image"] == image("web", n)).unwrap();
+            let upstreams = Routes::upstreams(routes.service_for(&host).unwrap());
+            let new = (new["id"].as_str().unwrap().to_owned(), "running".to_owned());
+            assert!(upstreams.contains(&new), "version {n} is not there yet: {upstreams:?}");
+        }
+    };
+    tokio::select! {
+        () = router => unreachable!("it goes on asking"),
+        () = releases => {}
+    }
+}
+
 /// An old container that ends by itself after the switch answers nobody any more: it does not start again beside the
 /// version that serves now, whose own container does.
 #[tokio::test]

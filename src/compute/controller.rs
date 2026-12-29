@@ -2186,6 +2186,8 @@ async fn switch(
         None,
     )
     .await?;
+    cx.state.compute.reached.switches(d.id);
+    cx.effects.switched.push(d.id);
     repo::compute::set_active_deployment(&mut *conn, world.env.id, d.id).await?;
     deployments::define(&mut *conn, &world.env, d).await?;
     cx.effects.attention.extend(world.waiting());

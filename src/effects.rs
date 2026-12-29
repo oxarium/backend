@@ -27,6 +27,8 @@ pub struct Effects {
     pub peers_changed: bool,
     /// HTTP routers must see a committed change ([`crate::compute::routes::changed`]).
     pub http_routes_changed: bool,
+    /// Deployments whose services the HTTP routers send to a new version from then on ([`crate::compute::reached`]).
+    pub switched: Vec<Uuid>,
     /// Environments the deployment controller must look at
     /// ([`crate::compute::attention`]: queued after the commit).
     pub attention: Vec<Uuid>,
@@ -64,6 +66,7 @@ impl Effects {
         if self.http_routes_changed {
             crate::compute::routes::changed(state).await;
         }
+        state.compute.reached.published(&self.switched, state.compute.routes.newest());
         crate::compute::attention(state, &self.attention).await;
         if !self.restart.is_empty() {
             crate::service::deployments::restart_after_rotation(state, &self.restart).await;
@@ -82,6 +85,7 @@ impl Effects {
         self.routes_changed |= other.routes_changed;
         self.peers_changed |= other.peers_changed;
         self.http_routes_changed |= other.http_routes_changed;
+        self.switched.extend(other.switched);
         self.attention.extend(other.attention);
         self.restart.extend(other.restart);
         self.commands.extend(other.commands);

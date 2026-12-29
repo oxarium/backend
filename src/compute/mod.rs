@@ -18,6 +18,7 @@ pub mod logs;
 pub mod model;
 pub mod needs;
 pub mod platform_hosts;
+pub mod reached;
 pub mod registry;
 pub mod release;
 pub mod retention;
@@ -47,6 +48,8 @@ pub struct Compute {
     pub exec: exec::Exec,
     /// The HTTP routes generation and its cached snapshot.
     pub routes: RoutesHub,
+    /// Which of the HTTP routers have what a release has switched.
+    pub reached: reached::Reached,
     /// The controller owes the HTTP routers a routes-generation bump.
     pub routes_dirty: RoutesDirty,
     /// Post-commit bumps of the HTTP routes generation, shared by concurrent changes.

@@ -270,7 +270,11 @@ pub async fn get_deployment(
     Auth(caller): Auth,
     Path(deployment_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    Ok(Json(deployments::get(&state, &caller, path_id(&deployment_id)?).await?))
+    let deployment = deployments::get(&state, &caller, path_id(&deployment_id)?).await?;
+    if deployment.status == DeploymentStatus::Ready {
+        state.compute.reached.everywhere(deployment.id).await;
+    }
+    Ok(Json(deployment))
 }
 
 pub async fn start_deployment(

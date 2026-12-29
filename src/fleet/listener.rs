@@ -251,11 +251,15 @@ async fn router_report(
 async fn http_router_routes(
     State(state): State<AppState>,
     slot: Option<Extension<inflight::Slot>>,
-    HttpRouterCaller(_, _): HttpRouterCaller,
+    HttpRouterCaller(router, _): HttpRouterCaller,
     Query(query): Query<DesiredQuery>,
 ) -> AppResult<Response> {
     let (since, wait) = query.parse()?;
     crate::compute::ensure_enabled(&state)?;
+    // One that has just started has no routes, and serves nobody.
+    if since > 0 {
+        state.compute.reached.has(router, since);
+    }
     let slot = slot.as_ref().map(|Extension(slot)| slot);
     match crate::compute::routes::routes(&state, since, Duration::from_secs(wait), slot).await? {
         crate::db::routes::Routes::Unchanged => Ok(StatusCode::NO_CONTENT.into_response()),
