@@ -28,6 +28,8 @@ const POLICY_ROLES_MAX: usize = 100;
 /// Locks of a restore that are not for something it makes: on the roles that get rights, and on what the Data API's
 /// triggers read.
 const OTHER_LOCKS: usize = 100;
+/// Locks of one extension that the restore makes itself ([`trusted_extensions`]): what its operators and types use.
+const EXTENSION_LOCKS: usize = 20;
 /// The advisory locks of [`fits`] are `(this, n)`: nobody else takes any there.
 const LOCK_SPACE: i32 = 0x6f78_6131;
 
@@ -61,6 +63,37 @@ pub async fn installed_extensions<T: Stream>(dst: &mut PgConn<T>) -> Result<Vec<
     Ok(result.rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
 }
 
+/// Whether the restore asks for an extension itself: it is not on the allow-list, and not a part of Supabase.
+fn made_here(ext: &catalog::Extension) -> bool {
+    let known = ext.name == "plpgsql" || Extension::parse(&ext.name).is_some();
+    !known && valid_name(&ext.name) && !catalog::SUPABASE_EXTENSIONS.contains(&ext.name.as_str())
+}
+
+/// Makes those of the source's extensions that are not on the allow-list and that Postgres trusts the owner of a database
+/// with, `uuid-ossp` most of all: part of the restore, so they go with it. Any other one is refused and stays away. They
+/// are where the agent has the others: `=` is a name of `citext` and of `hstore`, and apart nobody knows whose it is.
+pub async fn trusted_extensions<T: Stream>(
+    dst: &mut PgConn<T>,
+    cat: &Catalog,
+    installed: &mut Vec<String>,
+) -> Result<(), JobError> {
+    for ext in cat.extensions.iter().filter(|e| made_here(e)) {
+        if installed.contains(&ext.name) {
+            continue;
+        }
+        let make = format!("CREATE EXTENSION {} SCHEMA extensions", ident(&ext.name));
+        match dst.run(&["SAVEPOINT oxa_step", &make, "RELEASE SAVEPOINT oxa_step"], 0, 0, 0).await {
+            Ok(_) => installed.push(ext.name.clone()),
+            Err(PgError::Server(e)) => {
+                tracing::debug!(extension = %ext.name, error = %e.message, "not made in the target");
+                dst.simple("ROLLBACK TO SAVEPOINT oxa_step").await.map_err(lost)?;
+            }
+            Err(other) => return Err(lost(other)),
+        }
+    }
+    Ok(())
+}
+
 /// Tables already in the target's `schemas` (a cutover refuses to write
 /// over them).
 pub async fn existing_tables<T: Stream>(dst: &mut PgConn<T>, schemas: &[String]) -> Result<u64, JobError> {
@@ -90,8 +123,10 @@ pub fn describe(cat: &Catalog, installed: &[String], api: &Api) -> DatabaseRepor
     for ext in &cat.extensions {
         let status = if ext.name == "plpgsql" {
             "builtin"
+        } else if installed.contains(&ext.name) {
+            "installed"
         } else if Extension::parse(&ext.name).is_some() {
-            if installed.contains(&ext.name) { "installed" } else { "pending" }
+            "pending"
         } else {
             "not_allowed"
         };
@@ -221,7 +256,8 @@ pub fn locks(cat: &Catalog) -> usize {
     let types = cat.types.iter().filter(|t| t.kind == "e" && here(&t.schema)).count();
     let functions = cat.functions.iter().filter(|f| supported_function(f) && here(&f.schema)).count();
     let stores = tables.sum::<usize>() + views.sum::<usize>() + constraints.sum::<usize>() + indexes + sequences;
-    schemas.len() + stores + types + functions + OTHER_LOCKS
+    let extensions = cat.extensions.iter().filter(|e| made_here(e)).count() * EXTENSION_LOCKS;
+    schemas.len() + stores + types + functions + extensions + OTHER_LOCKS
 }
 
 /// Refuses a catalog that is too large for the target, before anything of it is written: a restore whose locks Postgres
