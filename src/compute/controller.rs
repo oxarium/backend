@@ -2244,6 +2244,10 @@ async fn steady(
         let config = ServiceConfig::from_stored(&inst_config(inst, rt));
         let stop_asked = inst.desired_state == "stopped";
         let stopped = inst.current() && matches!(inst.state.as_str(), "stopped" | "failed");
+        // It served, and now its container is on its way again or fails: the one that people were connected to has ended.
+        // Another would answer nobody, and only take memory from the version that serves now.
+        let has_ended =
+            inst.current() && matches!(inst.state.as_str(), "starting" | "failed") && inst.healthy != Some(true);
         let step = match rt.kind {
             ServiceKind::Cron => {
                 let limit = since + time::Duration::seconds(i64::from(config.timeout_s.unwrap_or(900)));
@@ -2253,6 +2257,7 @@ async fn steady(
                     Drain::Remove
                 }
             }
+            _ if has_ended => Drain::Remove,
             // No route, nothing in flight: stop at once.
             ServiceKind::Worker => {
                 release::drain(since, time::Duration::ZERO, config.stop_grace_s(), stop_asked, stopped, cx.now)
