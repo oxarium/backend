@@ -69,7 +69,7 @@ keys; an unknown one fails the deployment (`config_invalid`):
 kind = "web"
 root = "apps/web"                 # default "."
 # All optional; detection fills what is missing.
-builder = "auto"                  # auto | dockerfile | php | nextjs | vite | static | node | bun | go | rust | python
+builder = "auto"                  # auto | dockerfile | php | nextjs | vite | static | node | bun | go | rust | python | ruby
 dockerfile = "Dockerfile"         # builder = dockerfile
 build = "pnpm build"
 start = "node server.js"
@@ -113,6 +113,7 @@ What is built when nothing names a `builder`, the first line that fits:
 | 1 | `Dockerfile` | `dockerfile` | its `CMD` | container |
 | 2 | `index.php` in `public`, `web`, `webroot`, `public_html`, `htdocs` or at the top | `php` | Apache with PHP, on that folder | container |
 | 3 | `manage.py` | `python` | gunicorn on the project's `wsgi`, daphne with Channels | container |
+| 3a | `Gemfile` (`gems.rb`) of a Rails application or beside a `config.ru` (0.3.0) | `ruby` | `rails server`; else the server among its gems (Puma, Falcon, Unicorn), else `rackup` | container |
 | 4 | `package.json` depends on `next` | `nextjs` | `node server.js` (fixed: `start` in `oxarium.toml` is `config_invalid` for this builder) | container |
 | 5 | `package.json` whose build leaves pages: Vite, Astro, SvelteKit with `adapter-static`, Angular, Docusaurus, VitePress, Gatsby, Eleventy, Hexo, Create React App, Vue CLI, Expo, React Router without its server | `vite` | — | static (the framework's folder) |
 | 6 | any other `package.json` | `bun` with `bun.lock*`, else `node` | the `start` script, else the framework's server (Nuxt, SvelteKit, Astro, Angular, TanStack Start, SolidStart, NestJS, AdonisJS, Remix …) | container |
@@ -120,6 +121,7 @@ What is built when nothing names a `builder`, the first line that fits:
 | 8 | `Cargo.toml` | `rust` | the binary that `cargo run` takes | container |
 | 9 | `requirements.txt`, `pyproject.toml`, `Pipfile`, `setup.py` or `uv.lock` | `python` | `web:` of the `Procfile`, else the server for the app that FastAPI, Flask, Streamlit, Gradio … make, else `main.py` and its like | container |
 | 10 | `composer.json` or `*.php` | `php` | Apache with PHP | container |
+| 10a | any other `Gemfile` (0.3.0) | `ruby` | `web:` of the `Procfile`, else `app.rb` and its like | container |
 | 11 | `index.html` | `static` | — | static (`.`) |
 
 A repository may hold several apps, or say in a compose file how its services belong together. Nothing has
@@ -141,13 +143,14 @@ what nobody has to be asked for. Neither do it by hand nor ask the user for it:
 - **a database**, when the code works with PostgreSQL and the environment has none. The project's own names
   for the parts of its address (`DB_HOST`, `DB_PASSWORD` …) become variables like `DATABASE_URL`;
 - **its tables**: what the framework has for that (`prisma migrate deploy`, `php artisan migrate`,
-  `manage.py migrate` …) is the release command, unless `[release]` names another. It runs once, with
-  the login of `migration` under the same names, `DATABASE_URL` too;
+  `manage.py migrate`, `rails db:prepare` …) is the release command, unless `[release]` names another. It
+  runs once, with the login of `migration` under the same names, `DATABASE_URL` too;
 - **random keys** (`SECRET_KEY`, `JWT_SECRET`, `AUTH_SECRET` …), made once. A key of somebody else, such as
   `STRIPE_SECRET_KEY`, never;
 - **its own address** under the names that the code has for it (`APP_URL`, `NEXTAUTH_URL`,
   `ALLOWED_HOSTS` …), while it is built and while it runs;
-- **a disk** for a file of SQLite, with the first deployment of the service.
+- **a disk** for a file of SQLite, or for what visitors send to a Rails application, with the first
+  deployment of the service.
 
 A variable that is set already is never touched. What a person has to decide stands in `needs` of the
 deployment (`oxa deployments show`, `deploy_status`): values that nobody has set, an add-on that the code

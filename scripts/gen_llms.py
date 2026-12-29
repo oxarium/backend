@@ -113,13 +113,14 @@ what nobody has to be asked for. Neither do it by hand nor ask the user for it:
 - **a database**, when the code works with PostgreSQL and the environment has none. The project's own names
   for the parts of its address (`DB_HOST`, `DB_PASSWORD` …) become variables like `DATABASE_URL`;
 - **its tables**: what the framework has for that (`prisma migrate deploy`, `php artisan migrate`,
-  `manage.py migrate` …) is the release command, unless `[release]` names another. It runs once, with
-  the login of `migration` under the same names, `DATABASE_URL` too;
+  `manage.py migrate`, `rails db:prepare` …) is the release command, unless `[release]` names another. It
+  runs once, with the login of `migration` under the same names, `DATABASE_URL` too;
 - **random keys** (`SECRET_KEY`, `JWT_SECRET`, `AUTH_SECRET` …), made once. A key of somebody else, such as
   `STRIPE_SECRET_KEY`, never;
 - **its own address** under the names that the code has for it (`APP_URL`, `NEXTAUTH_URL`,
   `ALLOWED_HOSTS` …), while it is built and while it runs;
-- **a disk** for a file of SQLite, with the first deployment of the service.
+- **a disk** for a file of SQLite, or for what visitors send to a Rails application, with the first
+  deployment of the service.
 
 A variable that is set already is never touched. What a person has to decide stands in `needs` of the
 deployment (`oxa deployments show`, `deploy_status`): values that nobody has set, an add-on that the code
