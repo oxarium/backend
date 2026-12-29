@@ -2249,7 +2249,7 @@ async fn steady(
         // It served, and now its container is on its way again or fails: the one that people were connected to has ended.
         // Another would answer nobody, and only take memory from the version that serves now.
         let has_ended =
-            inst.current() && matches!(inst.state.as_str(), "starting" | "failed") && inst.healthy != Some(true);
+            inst.current() && matches!(inst.state.as_str(), "starting" | "failed") && inst.started_at.is_none();
         let step = match rt.kind {
             ServiceKind::Cron => {
                 let limit = since + time::Duration::seconds(i64::from(config.timeout_s.unwrap_or(900)));
