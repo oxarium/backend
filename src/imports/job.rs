@@ -438,8 +438,9 @@ async fn restore_into(
     src: &mut SourceConn,
     order: &Order<'_>,
 ) -> Result<Staged, JobError> {
-    let (mut dst, installed) = open_target(state, row, lease, order).await?;
+    let (mut dst, mut installed) = open_target(state, row, lease, order).await?;
     restore::begin(&mut dst).await?;
+    restore::trusted_extensions(&mut dst, order.cat, &mut installed).await?;
     let mut restorer = Restorer::new(src, &mut dst, restore::describe(order.cat, &installed, order.api));
     restorer.run(order.cat).await?;
     restorer.unmet(order.cat).await?;

@@ -120,8 +120,10 @@ impl Sides {
         let cat = catalog::read(&mut src).await?;
         assert!(access::installed(&mut dst).await?);
         restore::fits(&mut dst, &cat).await?;
+        let mut installed = restore::installed_extensions(&mut dst).await?;
         restore::begin(&mut dst).await?;
-        let mut restorer = Restorer::new(&mut src, &mut dst, restore::describe(&cat, &[], &api));
+        restore::trusted_extensions(&mut dst, &cat, &mut installed).await?;
+        let mut restorer = Restorer::new(&mut src, &mut dst, restore::describe(&cat, &installed, &api));
         restorer.run(&cat).await?;
         restorer.unmet(&cat).await?;
         let began = Instant::now();
@@ -663,11 +665,13 @@ async fn a_request_that_may_take_longer_at_the_source_is_told() {
 async fn extensions_in_public_are_found_where_they_are_here() {
     let seed = "CREATE EXTENSION citext SCHEMA public; CREATE EXTENSION pg_trgm SCHEMA public; \
                 CREATE EXTENSION hstore SCHEMA public; \
+                RESET ROLE; CREATE EXTENSION earthdistance SCHEMA public CASCADE; SET ROLE {name}_src; \
                 CREATE TYPE public.mood AS ENUM ('good', 'bad'); \
                 CREATE FUNCTION public.like_it(a public.citext, b public.mood) RETURNS boolean LANGUAGE sql STABLE \
                     AS $$ SELECT a::text <> '' AND b = 'good' $$; \
                 CREATE TABLE public.people (id int PRIMARY KEY, name public.citext NOT NULL DEFAULT 'x'::public.citext, \
-                    mood public.mood NOT NULL DEFAULT 'good', CHECK (public.similarity(name::text, 'x') >= 0)); \
+                    mood public.mood NOT NULL DEFAULT 'good', marks public.hstore DEFAULT 'a=>1'::public.hstore, \
+                    CHECK (public.similarity(name::text, 'x') >= 0)); \
                 CREATE INDEX people_name ON public.people USING gin ((name::text) public.gin_trgm_ops); \
                 ALTER TABLE public.people ENABLE ROW LEVEL SECURITY; \
                 CREATE POLICY liked ON public.people FOR SELECT USING (public.like_it(name, mood) AND name <> 'bob'::public.citext); \
@@ -679,6 +683,8 @@ async fn extensions_in_public_are_found_where_they_are_here() {
                     BEGIN ATOMIC SELECT word % 'ada'; END; \
                 CREATE FUNCTION public.tag(word text) RETURNS text LANGUAGE sql IMMUTABLE \
                     AS $$ SELECT public.hstore(word, '1')::text $$; \
+                CREATE FUNCTION public.far(km float8) RETURNS boolean LANGUAGE sql IMMUTABLE \
+                    AS $$ SELECT km * 1000 > public.earth() $$; \
                 CREATE FUNCTION public.show_trgm(n int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT n $$; \
                 CREATE VIEW public.own WITH (security_invoker) AS SELECT public.show_trgm(7) AS n; \
                 CREATE VIEW public.adas WITH (security_invoker) AS SELECT id FROM public.people WHERE name = 'ada'::public.citext; \
@@ -690,17 +696,29 @@ async fn extensions_in_public_are_found_where_they_are_here() {
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     let functions: Vec<String> =
         report.rls.functions.iter().map(|f| format!("{} {}({})", f.state, f.name, f.signature)).collect();
-    let off = ["off like_ada(text)", "off near(text)", "off same(citext, citext)", "off tag(text)"];
+    let off = [
+        "off far(double precision)",
+        "off like_ada(text)",
+        "off near(text)",
+        "off same(citext, citext)",
+        "off tag(text)",
+    ];
     // The project's own function has the name of one of the extension.
     let on = ["on like_it(citext, public.mood)", "on show_trgm(integer)"];
     assert_eq!(functions, [&off[..], &on[..]].concat());
     assert_eq!((report.rls.lost.tables, report.rls.lost.server), (0, 0), "{:?}", report.rls);
     // The text of a function stays as it is, so one looks for `similarity` where it is not, and one for an extension that
-    // nobody has here.
-    let unmet: Vec<String> = report.unmet.iter().map(|u| format!("{}: {}", u.name, u.names.join(", "))).collect();
-    assert_eq!(unmet, ["public.near(text): public.similarity", "public.tag(text): public.hstore"]);
+    // Postgres does not trust the owner of a database with.
+    let mut unmet: Vec<String> = report.unmet.iter().map(|u| format!("{}: {}", u.name, u.names.join(", "))).collect();
+    unmet.sort();
+    let far = "public.far(double precision): public.earth";
+    assert_eq!(unmet, [far, "public.near(text): public.similarity", "public.tag(text): public.hstore"]);
+    let status: Vec<String> = report.extensions.iter().map(|e| format!("{} {}", e.name, e.status)).collect();
+    let told = ["citext installed", "cube installed", "earthdistance not_allowed", "hstore installed"];
+    assert_eq!(status, [&told[..], &["pg_trgm installed", "plpgsql builtin"]].concat());
     // Where only the names of `text` were found, the first would say no.
-    for sql in ["SELECT public.same('Ada', 'ADA')::text", "SELECT public.like_ada('adam')::text"] {
+    let marked = "SELECT bool_and(marks -> 'a' = '1')::text FROM public.people";
+    for sql in ["SELECT public.same('Ada', 'ADA')::text", "SELECT public.like_ada('adam')::text", marked] {
         for db in [&mut there, &mut here] {
             assert_eq!(ask(db, ("service_role", None), sql).await.unwrap(), ["true"], "{sql}");
         }
