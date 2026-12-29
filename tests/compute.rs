@@ -1177,6 +1177,30 @@ async fn recreate_when_the_new_set_does_not_fit() {
     assert_eq!(instances(&roomy.desired(&roomy.node).await).len(), 1);
 }
 
+/// An old container that ends by itself after the switch answers nobody any more: it does not start again beside the
+/// version that serves now, whose own container does.
+#[tokio::test]
+async fn an_old_container_that_has_ended_does_not_start_again() {
+    let c = Cluster::start().await;
+    let (app, owner) = (&c.app, &c.owner.auth);
+    let (_, prod) = app.create_project(owner, c.owner.workspace_id, "Shop").await;
+    c.released(prod, json!({ "web": image("web", 1) }), Some(WEB_ONLY)).await;
+    c.released(prod, json!({ "web": image("web", 2) }), None).await;
+    let desired = c.desired(&c.node).await;
+    let webs = of_service(&desired, "web");
+    assert_eq!(webs.len(), 2, "the old one drains: {desired}");
+    let (old, new): (Vec<_>, Vec<_>) = webs.iter().partition(|i| i["spec"]["image"] == image("web", 1));
+    for its in [&old[0]["id"], &new[0]["id"]] {
+        c.fault(its, "starting", None, "out of memory (exit code 137); restarting in 1s");
+    }
+    c.run(&c.node).await;
+    c.settle().await;
+    let desired = c.desired(&c.node).await;
+    let left = of_service(&desired, "web");
+    assert_eq!(left.len(), 1, "{desired}");
+    assert_eq!(left[0]["id"], new[0]["id"], "{desired}");
+}
+
 /// A self-hosted server has no plan limits, only its own room: what does not fit is `422
 /// does_not_fit` with the numbers a console writes its own sentence from, and nothing changes.
 #[tokio::test]
