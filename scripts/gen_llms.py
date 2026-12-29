@@ -47,6 +47,9 @@ CONCEPTS = """\
   own. Its address and its password are variables of the environment.
 - **Disk**: a folder of a service that is there again after a deployment. Those of production are backed up
   each night.
+- **Sandbox**: a container for code that nobody has read yet, such as a script that you have just written. It has no
+  variables, keys or services of the project, the internet only when it is asked for, and it is gone when its time is
+  over. A server that runs in it can have an address to open. `sandbox_run`, or `oxa sandbox run`; the scope `sandboxes:run` is enough, and nobody has to approve it.
 - **Workspace DB**: the workspace's own database for end users (`auth.*`), balances (`ledger.*`)
   and payments (`billing.*`). Projects read it through views (`auth.users_view`,
   `ledger.balances_view`, …), never the tables.
